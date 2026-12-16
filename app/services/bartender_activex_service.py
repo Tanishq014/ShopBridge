@@ -5,9 +5,11 @@ import os
 import logging
 import platform
 from pathlib import Path
+import subprocess
 import sys
 import threading
-from typing import Any
+import time
+from typing import Any, Callable, TypeVar
 
 from app.services.field_config import normalize_field_name
 
@@ -20,10 +22,15 @@ except ImportError:
 
 
 logger = logging.getLogger(__name__)
+_T = TypeVar("_T")
 
 
 class BarTenderActiveXError(RuntimeError):
     """Raised when BarTender ActiveX field extraction cannot complete."""
+
+    def __init__(self, message: str, *, retryable: bool = True) -> None:
+        super().__init__(message)
+        self.retryable = retryable
 
 
 def _parse_named_substrings(
@@ -114,35 +121,110 @@ def extract_named_substrings(template_path: str) -> list[str]:
 
 def _validate_template_path(template_path: str) -> Path:
     if not template_path or not template_path.strip():
-        raise BarTenderActiveXError("Template path is missing.")
+        raise BarTenderActiveXError("Template path is missing.", retryable=False)
 
     path = Path(template_path).expanduser()
     if not path.exists() or not path.is_file():
-        raise BarTenderActiveXError(f"Template path is invalid or missing: {path}")
+        raise BarTenderActiveXError(f"Template path is invalid or missing: {path}", retryable=False)
     return path
 
 
 def _win32com_client() -> Any:
     if os.name != "nt":
-        raise BarTenderActiveXError("BarTender ActiveX is only available on Windows.")
+        raise BarTenderActiveXError("BarTender ActiveX is only available on Windows.", retryable=False)
 
     try:
         import win32com.client  # type: ignore
     except ImportError as exc:
         raise BarTenderActiveXError(
-            "pywin32 is not installed. Run: pip install -r requirements.txt"
+            "pywin32 is not installed. Run: pip install -r requirements.txt",
+            retryable=False,
         ) from exc
     return win32com.client
 
 
-def _dispatch_bartender(win32com_client: Any) -> Any:
+def _dispatch_bartender(win32com_client: Any, *, fresh: bool = False) -> Any:
     try:
+        if fresh and hasattr(win32com_client, "DispatchEx"):
+            return win32com_client.DispatchEx("BarTender.Application")
         return win32com_client.Dispatch("BarTender.Application")
     except Exception as exc:
         raise BarTenderActiveXError(
             "BarTender ActiveX Dispatch failed for ProgID 'BarTender.Application'. "
             f"Error: {_exception_detail(exc)}. {_runtime_detail()}."
         ) from exc
+
+
+def _terminate_bartend_processes() -> None:
+    if os.name != "nt":
+        return
+    try:
+        subprocess.run(
+            ["taskkill", "/F", "/IM", "bartend.exe"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except Exception:
+        pass
+    time.sleep(0.4)
+
+
+def _reset_bartender_engine(bt_app: Any, constants: Any) -> None:
+    _quit_without_saving(bt_app, constants)
+    _terminate_bartend_processes()
+
+
+def _run_with_bartender_retry(
+    operation: Callable[[Any, Any], _T],
+) -> _T:
+    with _com_session() as win32com_client:
+        constants = win32com_client.constants
+        for attempt in range(2):
+            bt_app = None
+            try:
+                bt_app = _dispatch_bartender(win32com_client, fresh=attempt > 0)
+                return operation(bt_app, constants)
+            except BarTenderActiveXError as exc:
+                if not exc.retryable or attempt > 0:
+                    raise
+                logger.warning(
+                    "BarTender ActiveX attempt failed (%s); resetting BarTender engine and retrying once.",
+                    exc,
+                )
+                _reset_bartender_engine(bt_app, constants)
+            except Exception as exc:
+                if attempt > 0:
+                    raise BarTenderActiveXError(
+                        f"BarTender automation failed after retry: {_exception_detail(exc)}"
+                    ) from exc
+                logger.warning(
+                    "BarTender ActiveX COM error (%s); resetting BarTender engine and retrying once.",
+                    exc,
+                )
+                _reset_bartender_engine(bt_app, constants)
+    raise BarTenderActiveXError("BarTender automation failed.")
+
+
+def _open_format_and_run(
+    bt_app: Any,
+    constants: Any,
+    path: Path,
+    *,
+    visible: bool,
+    fn: Callable[[Any], _T],
+) -> _T:
+    bt_format = None
+    try:
+        bt_app.Visible = bool(visible)
+        try:
+            bt_format = bt_app.Formats.Open(str(path), False, "")
+        except Exception as exc:
+            raise BarTenderActiveXError(f"Could not open BarTender template: {path}") from exc
+        return fn(bt_format)
+    finally:
+        _close_without_saving(bt_format, constants)
+        # Do NOT quit the app! Keep the BarTender engine alive for instant consecutive prints.
 
 
 def _constant(constants: Any, names: tuple[str, ...], fallback: Any) -> Any:
@@ -177,7 +259,8 @@ def _runtime_detail() -> str:
 def _ensure_pythoncom() -> None:
     if pythoncom is None:
         raise BarTenderActiveXError(
-            "pywin32 is not installed or pythoncom could not be imported. Run: pip install -r requirements.txt"
+            "pywin32 is not installed or pythoncom could not be imported. Run: pip install -r requirements.txt",
+            retryable=False,
         )
 
 
@@ -185,7 +268,8 @@ def _ensure_preview_com_helpers() -> None:
     _ensure_pythoncom()
     if VARIANT is None:
         raise BarTenderActiveXError(
-            "pywin32 preview support is not installed. Run: pip install -r requirements.txt"
+            "pywin32 preview support is not installed. Run: pip install -r requirements.txt",
+            retryable=False,
         )
 
 
@@ -278,21 +362,8 @@ def _values_for_actual_template_fields(bt_format: Any, values: dict[str, str], t
 def extract_named_substring_values(template_path: str) -> dict[str, str]:
     path = _validate_template_path(template_path)
 
-    bt_app = None
-    bt_format = None
-
-    with _com_session() as win32com_client:
-        constants = win32com_client.constants
-
-        try:
-            bt_app = _dispatch_bartender(win32com_client)
-            bt_app.Visible = False
-
-            try:
-                bt_format = bt_app.Formats.Open(str(path), False, "")
-            except Exception as exc:
-                raise BarTenderActiveXError(f"Could not open BarTender template: {path}") from exc
-
+    def _run(bt_app: Any, constants: Any) -> dict[str, str]:
+        def _extract(bt_format: Any) -> dict[str, str]:
             try:
                 raw_fields = bt_format.NamedSubStrings.GetAll(",", ":")
             except Exception as exc:
@@ -306,12 +377,15 @@ def extract_named_substring_values(template_path: str) -> dict[str, str]:
             logger.info("BarTender parsed named data source fields: %s", fields)
             logger.info("BarTender parsed named data source defaults: %s", defaults)
             if not fields:
-                raise BarTenderActiveXError("No named data sources found in this BarTender template.")
+                raise BarTenderActiveXError(
+                    "No named data sources found in this BarTender template.",
+                    retryable=False,
+                )
             return defaults
-        finally:
-            _close_without_saving(bt_format, constants)
-            # Do NOT quit the app! Keep the BarTender engine alive for instant consecutive prints.
-            # _quit_without_saving(bt_app, constants)
+
+        return _open_format_and_run(bt_app, constants, path, visible=False, fn=_extract)
+
+    return _run_with_bartender_retry(_run)
 
 
 def print_with_named_substrings(
@@ -321,23 +395,10 @@ def print_with_named_substrings(
     visible: bool = False,
 ) -> dict[str, object]:
     path = _validate_template_path(template_path)
-
-    bt_app = None
-    bt_format = None
     copy_count = max(1, int(copies or 1))
 
-    with _com_session() as win32com_client:
-        constants = win32com_client.constants
-
-        try:
-            bt_app = _dispatch_bartender(win32com_client)
-            bt_app.Visible = bool(visible)
-
-            try:
-                bt_format = bt_app.Formats.Open(str(path), False, "")
-            except Exception as exc:
-                raise BarTenderActiveXError(f"Could not open BarTender template: {path}") from exc
-
+    def _run(bt_app: Any, constants: Any) -> dict[str, object]:
+        def _print(bt_format: Any) -> dict[str, object]:
             clean_values = _values_for_actual_template_fields(bt_format, values, str(path))
             for field_name, field_value in clean_values.items():
                 try:
@@ -366,10 +427,10 @@ def print_with_named_substrings(
                 "fields": list(clean_values),
                 "result": "" if result is None else str(result),
             }
-        finally:
-            _close_without_saving(bt_format, constants)
-            # Do NOT quit the app! Keep the BarTender engine alive for instant consecutive prints.
-            # _quit_without_saving(bt_app, constants)
+
+        return _open_format_and_run(bt_app, constants, path, visible=bool(visible), fn=_print)
+
+    return _run_with_bartender_retry(_run)
 
 
 def print_with_activex(
@@ -396,9 +457,6 @@ def export_print_preview_to_image(
     dpi: int = 200,
 ) -> Path:
     path = _validate_template_path(template_path)
-
-    bt_app = None
-    bt_format = None
     preview_dir = Path(output_dir)
     preview_dir.mkdir(parents=True, exist_ok=True)
     image_type = "png"
@@ -409,18 +467,8 @@ def export_print_preview_to_image(
         except OSError:
             pass
 
-    with _com_session() as win32com_client:
-        constants = win32com_client.constants
-
-        try:
-            bt_app = _dispatch_bartender(win32com_client)
-            bt_app.Visible = bool(visible)
-
-            try:
-                bt_format = bt_app.Formats.Open(str(path), False, "")
-            except Exception as exc:
-                raise BarTenderActiveXError(f"Could not open BarTender template: {path}") from exc
-
+    def _run(bt_app: Any, constants: Any) -> Path:
+        def _export(bt_format: Any) -> Path:
             clean_values = _values_for_actual_template_fields(bt_format, values, str(path))
             for field_name, field_value in clean_values.items():
                 try:
@@ -465,7 +513,7 @@ def export_print_preview_to_image(
                     f"Output dir: {preview_dir}."
                 )
             return files[0]
-        finally:
-            _close_without_saving(bt_format, constants)
-            # Do NOT quit the app! Keep the BarTender engine alive for instant consecutive prints.
-            # _quit_without_saving(bt_app, constants)
+
+        return _open_format_and_run(bt_app, constants, path, visible=bool(visible), fn=_export)
+
+    return _run_with_bartender_retry(_run)
