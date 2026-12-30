@@ -355,10 +355,10 @@ def test_ensure_windows_printer_ready_resumes_paused_and_rejects_missing(monkeyp
     calls = {"resumed": 0, "closed": 0}
 
     class FakeWin32Print:
-        def OpenPrinter(self, name):
+        def OpenPrinter(self, name, defaults=None):
             if name == "MissingPrinter":
                 raise OSError(1801, "The printer name is invalid")
-            return f"handle:{name}"
+            return f"handle:{name}:{bool(defaults)}"
 
         def GetPrinter(self, handle, level):
             if calls["resumed"] == 0:
@@ -377,7 +377,7 @@ def test_ensure_windows_printer_ready_resumes_paused_and_rejects_missing(monkeyp
 
     bts._ensure_windows_printer_ready(SimpleNamespace(PrintSetup=SimpleNamespace(Printer="SNBC TVSE LP 46 NEO BPLE")))
     assert calls["resumed"] == 1
-    assert calls["closed"] == 1
+    assert calls["closed"] == 2
 
     missing_exc = OSError("The printer name is invalid")
     missing_exc.winerror = 1801

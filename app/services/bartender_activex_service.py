@@ -425,8 +425,15 @@ def _ensure_windows_printer_ready(bt_format: Any) -> None:
         info = win32print.GetPrinter(handle, 2)
         status = int(info.get("Status") or 0)
         if status & _PRINTER_STATUS_PAUSED:
+            admin_handle = None
             try:
-                win32print.SetPrinter(handle, 0, None, _PRINTER_CONTROL_RESUME)
+                desired_access = getattr(win32print, "PRINTER_ALL_ACCESS", 0xF000C)
+                try:
+                    admin_handle = win32print.OpenPrinter(printer_name, {"DesiredAccess": desired_access})
+                    resume_handle = admin_handle
+                except TypeError:
+                    resume_handle = handle
+                win32print.SetPrinter(resume_handle, 0, None, _PRINTER_CONTROL_RESUME)
                 refreshed = win32print.GetPrinter(handle, 2)
                 status = int(refreshed.get("Status") or 0)
             except Exception as exc:
@@ -434,6 +441,12 @@ def _ensure_windows_printer_ready(bt_format: Any) -> None:
                     f"Printer '{printer_name}' is paused in Windows and could not be resumed: {exc}",
                     retryable=False,
                 ) from exc
+            finally:
+                if admin_handle is not None:
+                    try:
+                        win32print.ClosePrinter(admin_handle)
+                    except Exception:
+                        pass
             if status & _PRINTER_STATUS_PAUSED:
                 raise BarTenderActiveXError(
                     f"Printer '{printer_name}' is paused in Windows. Resume it in Print Queue and retry.",
