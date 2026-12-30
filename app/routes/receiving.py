@@ -494,7 +494,8 @@ def update_draft_endpoint(item_id: int, data: UpdateDraftRequest, db: Session = 
             db.add(supplier)
     update_data = data.model_dump(exclude_unset=True)
     if "billing_item" in update_data:
-        item.billing_item = update_data["billing_item"]
+        from app.services.workflow.label_draft_service import format_billing_item_title_case
+        item.billing_item = format_billing_item_title_case(update_data["billing_item"])
         
     if "manual_overrides" in update_data:
         from app.services.workflow.form_state_service import parse_extra_field_values

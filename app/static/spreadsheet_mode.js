@@ -1096,7 +1096,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 }
                 
                 if (e.target.dataset && e.target.dataset.field === 'billing_item') {
-                    e.target.value = e.target.value.toLowerCase().replace(/(?:^|\s)\S/g, function(a) { return a.toUpperCase(); });
+                    e.target.value = e.target.value.replace(/\s+/g, ' ').trim().toLowerCase().replace(/(?:^|[\s/])\S/g, function(a) { return a.toUpperCase(); });
                 }
 
                 await saveCell(e.target);
@@ -1590,10 +1590,16 @@ document.addEventListener('DOMContentLoaded', () => {
                     });
                     printOverrides['coded_price'] = paddedCode.toUpperCase();
 
+                    const billingEl = tr.querySelector('input[data-field="billing_item"]');
+                    const billingVal = billingEl && billingEl.value
+                        ? billingEl.value.replace(/\s+/g, ' ').trim().toLowerCase().replace(/(?:^|[\s/])\S/g, (a) => a.toUpperCase())
+                        : null;
+                    if (billingEl && billingVal !== null) billingEl.value = billingVal;
+
                     // Force save the exact padded Code into the draft so BarTender receives the padded code
                     const draftPayload = {
                         template_id: tid ? parseInt(tid, 10) : null,
-                        billing_item: tr.querySelector('input[data-field="billing_item"]')?.value || null,
+                        billing_item: billingVal,
                         purchase_rate: parseFloat(tr.querySelector('input[data-field="purchase_rate"]')?.value) || null,
                         mrp: mrp > 0 ? mrp : null,
                         selling_price: sell,
@@ -1759,7 +1765,11 @@ document.addEventListener('DOMContentLoaded', () => {
             dynamicFields[inp.getAttribute('data-dynamic-field')] = inp.value;
         });
 
-        const billingItem = tr.querySelector('input[data-field="billing_item"]')?.value || null;
+        const billingEl = tr.querySelector('input[data-field="billing_item"]');
+        const billingItem = billingEl && billingEl.value
+            ? billingEl.value.replace(/\s+/g, ' ').trim().toLowerCase().replace(/(?:^|[\s/])\S/g, (a) => a.toUpperCase())
+            : null;
+        if (billingEl && billingItem !== null) billingEl.value = billingItem;
         
         let purchaseRate = parseFloat(tr.querySelector('input[data-field="purchase_rate"]')?.value);
         purchaseRate = isNaN(purchaseRate) ? null : purchaseRate;

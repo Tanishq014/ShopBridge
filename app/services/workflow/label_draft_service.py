@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass
 from typing import Any
 
@@ -40,6 +41,15 @@ class LabelDraft:
     ready: bool
     fields: list[DraftField]
     manual_overrides: dict[str, str]
+
+
+def format_billing_item_title_case(value: str | None) -> str | None:
+    if value is None:
+        return None
+    cleaned = re.sub(r"\s+", " ", str(value)).strip()
+    if not cleaned:
+        return None
+    return re.sub(r"(?:^|[\s/])\S", lambda m: m.group(0).upper(), cleaned.lower())
 
 
 def _get_semantic_mapping(template: TemplateMaster) -> dict[str, str]:
@@ -148,8 +158,9 @@ def resolve_draft(db: Session, item: ReceivingItem, template_id_override: int | 
         pricing_context["coded_price"] = generate_coded_price(item.confirmed_selling_price)
         
     if item.billing_item:
-        pricing_context["billing_item"] = item.billing_item
-        pricing_context["family_name"] = item.billing_item
+        formatted_billing = format_billing_item_title_case(item.billing_item)
+        pricing_context["billing_item"] = formatted_billing
+        pricing_context["family_name"] = formatted_billing
         
         
     template_field_settings = get_template_field_settings()

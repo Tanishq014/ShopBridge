@@ -288,8 +288,10 @@ def confirm_item_pricing(
     item.pricing_confirmed_at = datetime.now(timezone.utc).replace(tzinfo=None)
 
     from app.services.workflow.variant_resolution_service import resolve_variant_for_receiving
-    from app.services.workflow.label_draft_service import resolve_draft
+    from app.services.workflow.label_draft_service import resolve_draft, format_billing_item_title_case
     
+    if item.billing_item:
+        item.billing_item = format_billing_item_title_case(item.billing_item)
     draft = resolve_draft(db, item, template_id_override=final_template_id)
     
     # Safely resolve variant

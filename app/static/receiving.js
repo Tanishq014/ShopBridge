@@ -1030,9 +1030,15 @@ document.addEventListener('DOMContentLoaded', () => {
   document.getElementById('input-mrp')?.addEventListener('input', () => { updatePricingIndicators(); });
   document.getElementById('input-selling-price')?.addEventListener('input', updatePricingIndicators);
   
+  function toBillingTitleCase(val) {
+      return String(val || '').replace(/\s+/g, ' ').trim().toLowerCase().replace(/(?:^|[\s/])\S/g, (a) => a.toUpperCase());
+  }
+
   // Auto-save core pricing fields to draft
   document.getElementById('draft-billing-item')?.addEventListener('change', (e) => {
-      updateDraft({ billing_item: e.target.value });
+      const formatted = toBillingTitleCase(e.target.value);
+      e.target.value = formatted;
+      updateDraft({ billing_item: formatted });
   });
   
   document.getElementById('pricing-section')?.addEventListener('change', (e) => {
@@ -1236,10 +1242,10 @@ document.addEventListener('DOMContentLoaded', () => {
         const billInput = document.getElementById('draft-billing-item');
         if (billInput) {
             if (document.activeElement !== billInput) {
-                billInput.value = draft.billing_item || window.currentSuggestedBilling || '';
+                billInput.value = toBillingTitleCase(draft.billing_item || window.currentSuggestedBilling || '');
             }
             if (!draft.billing_item && window.currentSuggestedBilling) {
-                updateDraft({ billing_item: window.currentSuggestedBilling });
+                updateDraft({ billing_item: toBillingTitleCase(window.currentSuggestedBilling) });
             }
         }
         
@@ -1312,8 +1318,10 @@ document.addEventListener('DOMContentLoaded', () => {
                 input.addEventListener('input', (e) => {
                     // Capitalize Billing Item or Code fields if they are dynamically rendered
                     const fieldName = e.target.getAttribute('data-field');
-                    if (fieldName === 'billing_item' || fieldName === 'supplier_product_code') {
+                    if (fieldName === 'supplier_product_code') {
                         e.target.value = e.target.value.toUpperCase();
+                    } else if (fieldName === 'billing_item') {
+                        e.target.value = toBillingTitleCase(e.target.value);
                     }
                 });
                 input.addEventListener('change', (e) => {
