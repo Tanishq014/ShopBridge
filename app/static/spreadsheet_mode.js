@@ -711,8 +711,8 @@ document.addEventListener('DOMContentLoaded', () => {
                     <!-- Fixed Right -->
                     <div style="width: 60px;"><input type="number" class="grid-cell" data-field="copies" value="${defaultCopies}" min="1" max="1000" style="width: 100%; text-align: center;"></div>
                     <div style="width: 70px; text-align: center;">
-                        <button class="button primary btn-grid-print" style="margin: 0; width: 100%; padding: 0.2rem 0.25rem; font-size: 0.75rem; border-radius: 4px;" ${row.label_status === 'PRINTED' ? 'disabled' : ''}>
-                            ${row.label_status === 'PRINTED' ? 'Printed' : 'Print'}
+                        <button class="button primary btn-grid-print" style="margin: 0; width: 100%; padding: 0.2rem 0.25rem; font-size: 0.75rem; border-radius: 4px;">
+                            ${row.label_status === 'PRINTED' ? 'Reprint' : 'Print'}
                         </button>
                     </div>
                 </div>
@@ -1653,7 +1653,8 @@ document.addEventListener('DOMContentLoaded', () => {
                     const statusText = printedItem.label_status === 'QUEUED' ? 'Queued' : 'Printed';
                     
                     if (typeof window.showToast === 'function') window.showToast(statusText, 'success');
-                    btn.textContent = statusText;
+                    btn.disabled = false;
+                    btn.textContent = printedItem.label_status === 'QUEUED' ? 'Queued' : 'Reprint';
                     tr.classList.remove('error');
                     tr.classList.add('row-printed');
                     tr.setAttribute('data-label-status', printedItem.label_status);
