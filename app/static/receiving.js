@@ -1472,6 +1472,11 @@ document.addEventListener('DOMContentLoaded', () => {
       if (itemData.label_status === 'PRINTED') {
         closeSheet();
         showToast(isReprint ? 'Reprint sent to BarTender!' : 'Saved and sent to BarTender!');
+        const searchEl = document.getElementById('receiving-search');
+        if (searchEl) {
+          searchEl.focus();
+          searchEl.select();
+        }
       } else {
         showToast(`Saved, but print did not complete (${itemData.label_status || 'FAILED'}) — please retry!`, 'error');
       }

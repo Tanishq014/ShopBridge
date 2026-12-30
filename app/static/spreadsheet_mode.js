@@ -1679,23 +1679,11 @@ document.addEventListener('DOMContentLoaded', () => {
                         window.renderItems();
                     }
                     
-                    const rows = Array.from(table.querySelectorAll('.grid-row')).filter(r => r.style.display !== 'none');
-                    const rowIdx = rows.indexOf(tr);
-                    let nextRow = null;
-                    if (rowIdx !== -1) {
-                        nextRow = rows[rowIdx + 1];
-                    } else if (rows.length > 0) {
-                        // tr was filtered out (e.g. in Pending filter), so the row that slid up into position is rows[0]
-                        nextRow = rows[0];
-                    }
-                    if (nextRow) {
-                        const billingInput = nextRow.querySelector('input[data-field="billing_item"]') || nextRow.querySelector('.grid-cell');
-                        if (billingInput) {
-                            updateActiveGridRow(nextRow, billingInput);
-                            lastPrintFocusTime = Date.now();
-                            billingInput.focus();
-                            billingInput.select();
-                        }
+                    lastPrintFocusTime = Date.now();
+                    const searchInput = document.getElementById('receiving-search');
+                    if (searchInput) {
+                        searchInput.focus();
+                        searchInput.select();
                     }
                 } catch (err) {
                     console.error("Print error:", err);
