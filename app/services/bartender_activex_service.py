@@ -393,10 +393,10 @@ def validate_template_barcode_fit(template_path: Path | str, values: dict[str, s
 
     template_name = Path(template_path).name.strip().lower()
     if template_name == "r band.btw" and len(barcode_value) >= 8 and not barcode_value.isdigit():
-        raise BarTenderActiveXError(
-            f"Template 'R Band.btw' drops alphanumeric barcodes of 8+ characters ('{barcode_value}') in EPL output. "
-            "Use a 5-7 character barcode or select a wider template.",
-            retryable=False,
+        logger.warning(
+            "Template '%s' may clip/omit alphanumeric barcodes of 8+ characters ('%s') in EPL output.",
+            template_name,
+            barcode_value,
         )
 
 def _actual_named_substring_names(bt_format: Any, template_path: str) -> list[str]:

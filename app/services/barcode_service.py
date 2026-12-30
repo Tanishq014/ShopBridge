@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from pathlib import Path
 import secrets
 import json
 from typing import Any
@@ -12,6 +13,20 @@ from app.services.settings_service import get_barcode_settings
 
 
 MAX_RANDOM_BARCODE_ATTEMPTS = 50
+NARROW_EPL_TEMPLATE_NAMES = {
+    "r band.btw",
+    "double qr.btw",
+    "90 degree.btw",
+    "small_1.btw",
+    "small_2.btw",
+}
+
+
+def is_narrow_epl_template(template: Any | None) -> bool:
+    file_path = str(getattr(template, "bartender_file_path", "") or "").strip()
+    if not file_path:
+        return False
+    return Path(file_path).name.strip().lower() in NARROW_EPL_TEMPLATE_NAMES
 
 
 def normalize_barcode(value: str | None) -> str:
@@ -36,7 +51,12 @@ def _barcode_length(template: Any | None = None) -> int:
         if isinstance(defaults, dict):
             sample = normalize_barcode(defaults.get("barcode"))
     if sample:
-        return min(8, max(5, len(sample)))
+        length = min(8, max(5, len(sample)))
+        if is_narrow_epl_template(template) and length > 7:
+            return 6
+        return length
+    if is_narrow_epl_template(template) and settings.default_length > 7:
+        return 6
     return settings.default_length
 
 
@@ -54,9 +74,14 @@ def _random_candidate(length: int, allowed_chars: str) -> str:
     return "".join(secrets.choice(allowed_chars) for _ in range(length))
 
 
-def generate_configured_barcode(db: Session, template: Any | None = None) -> str:
+def generate_configured_barcode(
+    db: Session,
+    template: Any | None = None,
+    *,
+    length_override: int | None = None,
+) -> str:
     settings = get_barcode_settings()
-    length = _barcode_length(template)
+    length = length_override if length_override is not None else _barcode_length(template)
     allowed_chars = settings.allowed_chars
 
     for _ in range(MAX_RANDOM_BARCODE_ATTEMPTS):
@@ -77,6 +102,8 @@ def assign_barcode(
     requested_barcode: str | None = None,
     exclude_variant_id: int | None = None,
     template: Any | None = None,
+    *,
+    length_override: int | None = None,
 ) -> str:
     barcode = normalize_barcode(requested_barcode)
     if barcode:
@@ -84,4 +111,4 @@ def assign_barcode(
             raise ValueError(f"Barcode already exists: {barcode}")
         return barcode
 
-    return generate_configured_barcode(db, template=template)
+    return generate_configured_barcode(db, template=template, length_override=length_override)

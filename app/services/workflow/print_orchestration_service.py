@@ -5,7 +5,12 @@ from dataclasses import dataclass
 from sqlalchemy.orm import Session
 
 from app.models import LabelVariant, PrintJob, TemplateMaster
-from app.services.barcode_service import assign_barcode, barcode_exists, normalize_barcode
+from app.services.barcode_service import (
+    assign_barcode,
+    barcode_exists,
+    is_narrow_epl_template,
+    normalize_barcode,
+)
 from app.services.field_config import field_label, parse_required_fields
 from app.services.price_code_service import extract_price_code_candidates, generate_coded_price
 from app.services.settings_service import get_price_code_settings, get_template_field_settings
@@ -275,6 +280,7 @@ def process_new_stock_print(db: Session, data: PrintNewStockInput) -> PrintNewSt
                 raise WorkflowPrintError(str(exc)) from exc
     else:
         requested_barcode = data.barcode
+        length_override = None
         if (
             source_variant
             and details_changed
@@ -284,12 +290,25 @@ def process_new_stock_print(db: Session, data: PrintNewStockInput) -> PrintNewSt
             requested_barcode = ""
         if (
             not data.manual_barcode_override
+            and not source_variant
+            and is_narrow_epl_template(template)
+            and len(normalize_barcode(requested_barcode)) > 7
+        ):
+            requested_barcode = ""
+            length_override = 6
+        if (
+            not data.manual_barcode_override
             and requested_barcode.strip()
             and barcode_exists(db, normalize_barcode(requested_barcode))
         ):
             requested_barcode = ""
         try:
-            final_barcode = assign_barcode(db, requested_barcode, template=template)
+            final_barcode = assign_barcode(
+                db,
+                requested_barcode,
+                template=template,
+                length_override=length_override,
+            )
         except ValueError as exc:
             raise WorkflowPrintError(str(exc)) from exc
         variant = LabelVariant(

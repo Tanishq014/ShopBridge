@@ -269,16 +269,86 @@ def test_keep_open_closes_previous_format_only_after_opening_new(tmp_path, monke
     assert events.index(("open", str(tpl_b))) < events.index(("close", str(tpl_a)))
 
 
-def test_validate_template_barcode_fit_blocks_empty_and_r_band_overflow():
+def test_validate_template_barcode_fit_blocks_empty_and_allows_nonblocking_prints():
     with pytest.raises(bts.BarTenderActiveXError, match="empty"):
         bts.validate_template_barcode_fit("small_1.btw", {"barcode": "   "})
 
-    with pytest.raises(bts.BarTenderActiveXError, match="R Band"):
-        bts.validate_template_barcode_fit(r"C:\s2\bartender_templates\R Band.btw", {"barcode": "L7BJKMJ8"})
-
+    bts.validate_template_barcode_fit(r"C:\s2\bartender_templates\R Band.btw", {"barcode": "L7BJKMJ8"})
     bts.validate_template_barcode_fit(r"C:\s2\bartender_templates\R Band.btw", {"barcode": "AB3CD7E"})
     bts.validate_template_barcode_fit(r"C:\s2\bartender_templates\R Band.btw", {"barcode": "12345678"})
     bts.validate_template_barcode_fit(r"C:\s2\bartender_templates\small_2.btw", {"barcode": "L7BJKMJ8"})
+
+
+def test_narrow_template_defaults_gt7_to_6_char_barcode(monkeypatch):
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+    from app.db import Base
+    from app.models import TemplateMaster
+    from app.services.barcode_service import _barcode_length, assign_barcode
+    from app.services.workflow.print_orchestration_service import PrintNewStockInput, process_new_stock_print
+
+    engine = create_engine("sqlite:///:memory:")
+    Base.metadata.create_all(bind=engine)
+    SessionLocal = sessionmaker(bind=engine)
+    db = SessionLocal()
+    tpl = TemplateMaster(
+        template_id="R_BAND_TEST",
+        template_name="R Band",
+        bartender_file_path=__file__,
+        required_fields="mrp,barcode,coded_price",
+        barcode_sample_value="12345678",
+        active_status=True,
+    )
+    # Use a narrow template filename while keeping an existing file path check satisfied
+    import tempfile
+    from pathlib import Path
+    with tempfile.TemporaryDirectory() as td:
+        rband_file = Path(td) / "R Band.btw"
+        rband_file.write_text("dummy", encoding="utf-8")
+        tpl.bartender_file_path = str(rband_file)
+        db.add(tpl)
+        db.commit()
+        db.refresh(tpl)
+
+        assert _barcode_length(tpl) == 6
+        assert len(assign_barcode(db, template=tpl)) == 6
+
+        created = {}
+
+        def fake_create_job(db_arg, variant, template, copies):
+            created["barcode"] = variant.barcode
+            return SimpleNamespace(id=1, variant_id=variant.id, variant=variant, status="printed", error_message=None)
+
+        monkeypatch.setattr("app.services.workflow.print_orchestration_service.create_print_job", fake_create_job)
+        process_new_stock_print(
+            db,
+            PrintNewStockInput(
+                workflow_mode="print",
+                existing_variant_id="",
+                family_id="",
+                family_name="Test Band",
+                category="cosmetics",
+                barcode="L7BJKMJ8",
+                brand="",
+                item_display_name="Test Band",
+                article_no="",
+                size="",
+                batch_no="",
+                expiry="",
+                mrp="49",
+                selling_price="35",
+                coded_price="TXK",
+                extra_field_values="{}",
+                selected_price_code_key="",
+                print_without_billing_price=False,
+                force_new_barcode=False,
+                template_id=tpl.id,
+                copies=1,
+                manual_barcode_override=False,
+            ),
+        )
+        assert len(created["barcode"]) == 6
+    db.close()
 
 
 def test_redirect_and_phone_json_expose_pending_csv_fallback_errors():
