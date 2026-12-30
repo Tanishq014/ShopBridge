@@ -83,7 +83,7 @@ def _phone_print_redirect_url(job: PrintJob, template: TemplateMaster, category:
         "category": category,
         "load_variant_id": job.variant_id,
     }
-    if job.status == "failed" and job.error_message:
+    if job.status in {"failed", "pending"} and job.error_message:
         query["print_error"] = job.error_message
     return f"/phone-print?{urlencode(query)}"
 
@@ -95,9 +95,11 @@ def _print_status_message(db: Session, printed: int | None) -> str | None:
     if job and job.status == "printed":
         return f"Print job #{printed} sent to BarTender."
     if job and job.status == "pending":
+        if job.error_message:
+            return None
         return f"CSV print job #{printed} created."
     if job and job.status == "failed":
-        return f"Print job #{printed} failed. CSV fallback may be available."
+        return None
     return f"Print job #{printed} created."
 
 
@@ -181,9 +183,12 @@ def new_stock(
         if job and job.status == "printed":
             message = f"Print job #{printed} sent to BarTender."
         elif job and job.status == "pending":
-            message = f"CSV print job #{printed} created."
+            if job.error_message:
+                print_error = print_error or job.error_message
+            else:
+                message = f"CSV print job #{printed} created."
         elif job and job.status == "failed":
-            message = f"Print job #{printed} failed. CSV fallback may be available."
+            print_error = print_error or job.error_message or f"Print job #{printed} failed."
         else:
             message = f"Print job #{printed} created."
     if extracted:
@@ -594,6 +599,16 @@ def phone_print_new_stock_json(
 
     variant_id = result.job.variant_id if result.job else None
     barcode_val = result.job.variant.barcode if result.job and result.job.variant else None
+    if not result.job or result.job.status != "printed":
+        return JSONResponse(
+            {
+                "ok": False,
+                "barcode": barcode_val,
+                "variant_id": variant_id,
+                "error": (result.job.error_message if result.job else None) or "Print job did not complete.",
+            },
+            status_code=500,
+        )
 
     return JSONResponse({
         "ok": True,

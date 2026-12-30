@@ -2499,6 +2499,9 @@
       showCachedTemplatePreview();
       closeVariantMenu();
       closeBillingItemMenu();
+      if (!existingVariantId.value && !manualBarcodeOverride.checked) {
+        fields.barcode.value = "";
+      }
       applyTemplateFields({resetCustomValues: true});
       saveWorkflowState();
     });

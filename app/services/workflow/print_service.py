@@ -60,6 +60,6 @@ def new_stock_print_redirect_url(job: PrintJob, template: TemplateMaster, catego
         "category": category,
         "load_variant_id": job.variant_id,
     }
-    if job.status == "failed" and job.error_message:
+    if job.status in {"failed", "pending"} and job.error_message:
         query["print_error"] = job.error_message
     return f"/new-stock?{urlencode(query)}"

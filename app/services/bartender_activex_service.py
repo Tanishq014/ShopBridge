@@ -171,6 +171,7 @@ def _terminate_bartend_processes() -> None:
 
 
 def _reset_bartender_engine(bt_app: Any, constants: Any) -> None:
+    _OPEN_FORMAT_MTIMES.clear()
     _quit_without_saving(bt_app, constants)
     _terminate_bartend_processes()
 
@@ -215,16 +216,36 @@ def _open_format_and_run(
     fn: Callable[[Any], _T],
 ) -> _T:
     bt_format = None
+    keep_open = _supports_keep_open(bt_app)
+    norm_path = _normalized_format_path(path)
+    try:
+        current_mtime_ns = path.stat().st_mtime_ns
+    except OSError:
+        current_mtime_ns = 0
+
+    if keep_open and norm_path in _OPEN_FORMAT_MTIMES and _OPEN_FORMAT_MTIMES[norm_path] != current_mtime_ns:
+        _TEMPLATE_FIELD_CACHE.pop(str(path), None)
+        raise BarTenderActiveXError(
+            f"BarTender template changed on disk; reloading '{path.name}'.",
+            retryable=True,
+        )
+
     try:
         bt_app.Visible = bool(visible)
         try:
             bt_format = bt_app.Formats.Open(str(path), False, "")
         except Exception as exc:
             raise BarTenderActiveXError(f"Could not open BarTender template: {path}") from exc
+        if keep_open:
+            _OPEN_FORMAT_MTIMES[norm_path] = current_mtime_ns
+            # Close previous formats AFTER opening this one so Formats.Count never drops to 0,
+            # which otherwise triggers a ToolkitPro crash inside BarTend.exe on the next Open.
+            _close_other_open_formats(bt_app, path, constants)
         return fn(bt_format)
     finally:
-        _close_without_saving(bt_format, constants)
-        # Do NOT quit the app! Keep the BarTender engine alive for instant consecutive prints.
+        if not keep_open:
+            _close_without_saving(bt_format, constants)
+            # Do NOT quit the app! Keep the BarTender engine alive for instant consecutive prints.
 
 
 def _constant(constants: Any, names: tuple[str, ...], fallback: Any) -> Any:
@@ -315,6 +336,68 @@ def _message_variant_detail(messages: Any) -> str:
 
 
 _TEMPLATE_FIELD_CACHE: dict[str, list[str]] = {}
+_OPEN_FORMAT_MTIMES: dict[str, int] = {}
+
+
+def _normalized_format_path(path: Path | str) -> str:
+    return os.path.normcase(os.path.abspath(str(path)))
+
+
+def _supports_keep_open(bt_app: Any) -> bool:
+    formats = getattr(bt_app, "Formats", None)
+    if formats is None:
+        return False
+    try:
+        int(formats.Count)
+        iter(formats)
+        return True
+    except Exception:
+        return False
+
+
+def _close_other_open_formats(bt_app: Any, active_path: Path, constants: Any) -> None:
+    formats = getattr(bt_app, "Formats", None)
+    if formats is None:
+        return
+    target_norm = _normalized_format_path(active_path)
+    to_close: list[Any] = []
+    try:
+        for open_format in formats:
+            try:
+                file_name = str(getattr(open_format, "FileName", "") or "")
+            except Exception:
+                file_name = ""
+            if not file_name or _normalized_format_path(file_name) != target_norm:
+                to_close.append(open_format)
+    except Exception:
+        return
+
+    for open_format in to_close:
+        _close_without_saving(open_format, constants)
+
+
+def validate_template_barcode_fit(template_path: Path | str, values: dict[str, str]) -> None:
+    barcode_value = ""
+    for field_name, field_value in values.items():
+        if normalize_field_name(field_name) == "barcode":
+            barcode_value = "" if field_value is None else str(field_value).strip()
+            if not barcode_value:
+                raise BarTenderActiveXError(
+                    "Barcode value is empty; refusing to print a label without a barcode.",
+                    retryable=False,
+                )
+            break
+
+    if not barcode_value:
+        return
+
+    template_name = Path(template_path).name.strip().lower()
+    if template_name == "r band.btw" and len(barcode_value) >= 8 and not barcode_value.isdigit():
+        raise BarTenderActiveXError(
+            f"Template 'R Band.btw' drops alphanumeric barcodes of 8+ characters ('{barcode_value}') in EPL output. "
+            "Use a 5-7 character barcode or select a wider template.",
+            retryable=False,
+        )
 
 def _actual_named_substring_names(bt_format: Any, template_path: str) -> list[str]:
     if template_path in _TEMPLATE_FIELD_CACHE:
@@ -400,6 +483,7 @@ def print_with_named_substrings(
     def _run(bt_app: Any, constants: Any) -> dict[str, object]:
         def _print(bt_format: Any) -> dict[str, object]:
             clean_values = _values_for_actual_template_fields(bt_format, values, str(path))
+            validate_template_barcode_fit(path, clean_values)
             for field_name, field_value in clean_values.items():
                 try:
                     bt_format.SetNamedSubStringValue(field_name, field_value)
@@ -416,9 +500,14 @@ def print_with_named_substrings(
                 ) from exc
 
             try:
-                result = bt_format.PrintOut(False, False)
+                result = bt_format.PrintOut(True, False)
             except Exception as exc:
                 raise BarTenderActiveXError("BarTender print failed while sending the job.") from exc
+
+            if result not in (None, 0):
+                raise BarTenderActiveXError(
+                    f"BarTender PrintOut did not succeed (status code: {result})."
+                )
 
             return {
                 "mode": "activex",

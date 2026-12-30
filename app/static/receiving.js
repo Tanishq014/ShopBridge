@@ -1461,8 +1461,12 @@ document.addEventListener('DOMContentLoaded', () => {
       updateRowDOM(currentItemId, itemData);
       
       renderItems();
-      closeSheet();
-      showToast(isReprint ? 'Reprint requested!' : 'Saved and print requested!');
+      if (itemData.label_status === 'PRINTED') {
+        closeSheet();
+        showToast(isReprint ? 'Reprint sent to BarTender!' : 'Saved and sent to BarTender!');
+      } else {
+        showToast(`Saved, but print did not complete (${itemData.label_status || 'FAILED'}) — please retry!`, 'error');
+      }
     } catch (err) {
       showToast(err.message, 'error');
     } finally {

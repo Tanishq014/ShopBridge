@@ -196,6 +196,8 @@ def process_print_job(
         return job
 
     values = _named_substring_values(job)
+    if "barcode" in values and not str(values.get("barcode") or "").strip():
+        return _mark_failed(db, job, "Barcode value is empty; refusing to print a label without a barcode.")
     try:
         print_with_activex(
             job.template.bartender_file_path,

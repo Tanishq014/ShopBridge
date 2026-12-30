@@ -137,3 +137,163 @@ def test_print_raises_after_exhausting_single_retry(tmp_path, monkeypatch):
     with pytest.raises(bts.BarTenderActiveXError, match="Could not open BarTender template"):
         bts.print_with_named_substrings(str(tpl), {"barcode": "ABC123"}, copies=1)
     assert calls == {"dispatch": 1, "dispatchex": 1, "reset": 1}
+
+
+def test_print_waits_for_spool_and_retries_nonzero_printout_status(tmp_path, monkeypatch):
+    tpl = tmp_path / "small_1.btw"
+    tpl.write_text("dummy", encoding="utf-8")
+
+    bts._TEMPLATE_FIELD_CACHE.pop(str(tpl), None)
+    bts._OPEN_FORMAT_MTIMES.clear()
+    wait_flags = []
+    calls = {"reset": 0}
+
+    def make_client(return_code: int):
+        class StubFormat:
+            def __init__(self):
+                self.IdenticalCopiesOfLabel = 0
+                self.NamedSubStrings = SimpleNamespace(GetAll=lambda a, b: "barcode,123:")
+
+            def SetNamedSubStringValue(self, k, v):
+                pass
+
+            def PrintOut(self, wait_for_completion, show_status):
+                wait_flags.append((wait_for_completion, show_status, return_code))
+                return return_code
+
+            def Close(self, save_changes):
+                pass
+
+        return SimpleNamespace(
+            Visible=False,
+            Formats=SimpleNamespace(Open=lambda *a: StubFormat()),
+        )
+
+    class MixedClient:
+        constants = SimpleNamespace(btDoNotSaveChanges=1)
+
+        def Dispatch(self, progid):
+            return make_client(2)
+
+        def DispatchEx(self, progid):
+            return make_client(0)
+
+    @contextmanager
+    def fake_com_session():
+        yield MixedClient()
+
+    monkeypatch.setattr(bts, "_com_session", fake_com_session)
+    monkeypatch.setattr(
+        bts,
+        "_reset_bartender_engine",
+        lambda bt_app, constants: calls.__setitem__("reset", calls["reset"] + 1),
+    )
+
+    result = bts.print_with_named_substrings(str(tpl), {"barcode": "V9WFM"}, copies=1)
+    assert result["printed"] is True
+    assert wait_flags == [(True, False, 2), (True, False, 0)]
+    assert calls["reset"] == 1
+
+
+def test_keep_open_closes_previous_format_only_after_opening_new(tmp_path, monkeypatch):
+    tpl_a = tmp_path / "small_1.btw"
+    tpl_b = tmp_path / "small_2.btw"
+    tpl_a.write_text("a", encoding="utf-8")
+    tpl_b.write_text("b", encoding="utf-8")
+
+    bts._TEMPLATE_FIELD_CACHE.pop(str(tpl_a), None)
+    bts._TEMPLATE_FIELD_CACHE.pop(str(tpl_b), None)
+    bts._OPEN_FORMAT_MTIMES.clear()
+    events = []
+
+    class ManagedFormat:
+        def __init__(self, path):
+            self.FileName = str(path)
+            self.IdenticalCopiesOfLabel = 0
+            self.NamedSubStrings = SimpleNamespace(GetAll=lambda a, b: "barcode,123:")
+
+        def SetNamedSubStringValue(self, k, v):
+            pass
+
+        def PrintOut(self, wait_for_completion, show_status):
+            events.append(("print", self.FileName))
+            return 0
+
+        def Close(self, save_changes):
+            events.append(("close", self.FileName))
+            open_formats.items = [f for f in open_formats.items if f is not self]
+
+    class OpenFormatsCollection:
+        def __init__(self):
+            self.items = []
+
+        @property
+        def Count(self):
+            return len(self.items)
+
+        def __iter__(self):
+            return iter(self.items)
+
+        def Open(self, path, read_only, password):
+            for existing in self.items:
+                if existing.FileName == path:
+                    events.append(("reuse", path))
+                    return existing
+            events.append(("open", path))
+            fmt = ManagedFormat(path)
+            self.items.append(fmt)
+            assert self.Count >= 1
+            return fmt
+
+    open_formats = OpenFormatsCollection()
+    app = SimpleNamespace(Visible=False, Formats=open_formats)
+
+    class PersistentClient:
+        constants = SimpleNamespace(btDoNotSaveChanges=1)
+
+        def Dispatch(self, progid):
+            return app
+
+    @contextmanager
+    def fake_com_session():
+        yield PersistentClient()
+
+    monkeypatch.setattr(bts, "_com_session", fake_com_session)
+
+    bts.print_with_named_substrings(str(tpl_a), {"barcode": "V9WFM"}, copies=1)
+    assert open_formats.Count == 1
+    bts.print_with_named_substrings(str(tpl_b), {"barcode": "4KMGLK"}, copies=1)
+    assert open_formats.Count == 1
+    assert ("open", str(tpl_b)) in events
+    assert ("close", str(tpl_a)) in events
+    assert events.index(("open", str(tpl_b))) < events.index(("close", str(tpl_a)))
+
+
+def test_validate_template_barcode_fit_blocks_empty_and_r_band_overflow():
+    with pytest.raises(bts.BarTenderActiveXError, match="empty"):
+        bts.validate_template_barcode_fit("small_1.btw", {"barcode": "   "})
+
+    with pytest.raises(bts.BarTenderActiveXError, match="R Band"):
+        bts.validate_template_barcode_fit(r"C:\s2\bartender_templates\R Band.btw", {"barcode": "L7BJKMJ8"})
+
+    bts.validate_template_barcode_fit(r"C:\s2\bartender_templates\R Band.btw", {"barcode": "AB3CD7E"})
+    bts.validate_template_barcode_fit(r"C:\s2\bartender_templates\R Band.btw", {"barcode": "12345678"})
+    bts.validate_template_barcode_fit(r"C:\s2\bartender_templates\small_2.btw", {"barcode": "L7BJKMJ8"})
+
+
+def test_redirect_and_phone_json_expose_pending_csv_fallback_errors():
+    from app.services.workflow.print_service import new_stock_print_redirect_url
+    from app.routes.workflow import _print_status_message
+
+    job = SimpleNamespace(
+        id=42,
+        variant_id=9,
+        status="pending",
+        error_message="ActiveX failed: Could not open BarTender template.",
+    )
+    tpl = SimpleNamespace(id=26)
+    url = new_stock_print_redirect_url(job, tpl, "clothes")
+    assert "print_error=" in url
+
+    msg = _print_status_message(SimpleNamespace(get=lambda cls, jid: job), 42)
+    assert msg is None
