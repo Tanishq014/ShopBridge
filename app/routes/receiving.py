@@ -42,6 +42,50 @@ from app.models import ReceivingSession, ReceivingItem
 def create_supplier(data: SupplierBase, db: Session = Depends(get_db)):
     return get_or_create_supplier(db, data.name)
 
+
+def _normalize_structured_aliases_json(structured_aliases: str | None) -> str | None:
+    if structured_aliases is None:
+        return None
+    val = structured_aliases.strip()
+    if not val:
+        return None
+    try:
+        obj = json.loads(val)
+    except json.JSONDecodeError as exc:
+        raise ValueError("Structured Aliases must be valid JSON format.") from exc
+    if not isinstance(obj, dict):
+        raise ValueError("Structured Aliases must be a JSON dictionary (object).")
+    return json.dumps(obj)
+
+
+def _update_supplier_ai_settings(
+    supplier,
+    extraction_notes: str | None,
+    structured_aliases: str | None,
+) -> None:
+    if extraction_notes is not None:
+        supplier.extraction_notes = extraction_notes.strip() if extraction_notes.strip() else None
+    if structured_aliases is not None:
+        supplier.structured_aliases = _normalize_structured_aliases_json(structured_aliases)
+
+
+@router.post("/suppliers/ai-settings", response_model=SupplierRead)
+def save_supplier_ai_settings(
+    supplier_name: str = Form(...),
+    extraction_notes: str = Form(None),
+    structured_aliases: str = Form(None),
+    db: Session = Depends(get_db),
+):
+    try:
+        supplier = get_or_create_supplier(db, supplier_name)
+        _update_supplier_ai_settings(supplier, extraction_notes, structured_aliases)
+        db.add(supplier)
+        db.commit()
+        db.refresh(supplier)
+        return supplier
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
 @router.post("/sessions", response_model=ReceivingSessionRead)
 def create_session(data: ReceivingSessionCreate, db: Session = Depends(get_db)):
     try:
@@ -379,29 +423,12 @@ def create_new_session_ui(
         inv_date = None
         if invoice_date:
             inv_date = datetime.strptime(invoice_date, "%Y-%m-%d").date()
-            
-        parsed_aliases = None
-        if structured_aliases is not None:
-            val = structured_aliases.strip()
-            if val:
-                import json
-                try:
-                    obj = json.loads(val)
-                    if not isinstance(obj, dict):
-                        raise ValueError("Structured Aliases must be a JSON dictionary (object).")
-                    parsed_aliases = val
-                except json.JSONDecodeError:
-                    raise ValueError("Structured Aliases must be valid JSON format.")
-                    
+
+        parsed_aliases = _normalize_structured_aliases_json(structured_aliases)
+
         # 2. Apply DB state
         supplier = get_or_create_supplier(db, supplier_name)
-        
-        # Save Supplier AI instructions
-        if extraction_notes is not None:
-            supplier.extraction_notes = extraction_notes.strip() if extraction_notes.strip() else None
-            
-        if structured_aliases is not None:
-            supplier.structured_aliases = parsed_aliases
+        _update_supplier_ai_settings(supplier, extraction_notes, parsed_aliases)
             
         # 3. Create session (this calls db.commit() internally)
         session_data = ReceivingSessionCreate(

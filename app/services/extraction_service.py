@@ -3,11 +3,13 @@ import uuid
 import time
 import re
 from datetime import datetime, timezone
+from typing import Any
 from sqlalchemy.orm import Session
 from fastapi import BackgroundTasks
 
 from app.models import ExtractionJob, ReceivingSession, ReceivingItem, Supplier, TemplateMaster, SupplierExtractionExample
 from app.extraction.gemini_provider import GeminiProvider
+from app.services.workflow.label_draft_service import format_billing_item_title_case
 
 def clean_suggested_billing_item(val: str | None) -> str | None:
     if not val:
@@ -35,6 +37,231 @@ def clean_suggested_billing_item(val: str | None) -> str | None:
     s = re.sub(r'\s+', ' ', s).strip()
     
     return s or None
+
+
+_SOURCE_FIELD_ALIASES = {
+    "source_row_number": "source_row_number",
+    "bill_serial_no": "source_row_number",
+    "serial_no_row": "source_row_number",
+    "sr_no": "source_row_number",
+    "srno": "source_row_number",
+    "sno": "source_row_number",
+    "serial_number": "serial_number",
+    "raw_description": "raw_description",
+    "normalized_description": "normalized_description",
+    "suggested_billing_item": "suggested_billing_item",
+    "billing_item": "suggested_billing_item",
+    "quantity": "quantity",
+    "unit": "unit",
+    "purchase_rate": "purchase_rate",
+    "mrp": "mrp",
+    "supplier_product_code": "supplier_product_code",
+    "hsn_code": "hsn_code",
+    "line_amount": "line_amount",
+    "brand": "brand",
+    "size": "size",
+    "color": "color",
+    "article_number": "article_number",
+    "article_no": "article_number",
+    "article": "article_number",
+    "batch_number": "batch_number",
+    "batch_no": "batch_number",
+    "expiry": "expiry",
+    "manufacturer": "manufacturer",
+    "design": "design",
+    "model_no": "model_no",
+    "discount": "discount",
+}
+
+
+def _safe_extracted_val(field: Any) -> Any:
+    if field is None:
+        return None
+    v = field.value if hasattr(field, "value") else field
+    if isinstance(v, float) and v.is_integer():
+        return int(v)
+    return v
+
+
+def _safe_extracted_float(val: Any) -> float | None:
+    if val is None:
+        return None
+    if isinstance(val, (int, float)):
+        return float(val)
+    if isinstance(val, str):
+        try:
+            return float(val.replace(",", "").strip())
+        except ValueError:
+            return None
+    return None
+
+
+def _is_dozen_unit(unit_raw: str | None) -> bool:
+    if not unit_raw:
+        return False
+    cleaned = re.sub(r"[^A-Za-z]", "", str(unit_raw)).upper()
+    return cleaned.startswith("DOZ") or cleaned in {"DZN", "DZ"}
+
+
+def _apply_structured_column_mappings(
+    row: Any,
+    structured_aliases: dict[str, str] | None,
+    custom_attrs: dict[str, Any],
+    r_item: ReceivingItem,
+) -> None:
+    """Apply explicit user column mappings (target -> Gemini/invoice source field)."""
+    if not structured_aliases or not isinstance(structured_aliases, dict):
+        return
+
+    for raw_target, raw_source in structured_aliases.items():
+        if not raw_target or not raw_source:
+            continue
+        target = str(raw_target).strip().lower()
+        source_norm = re.sub(r"[^a-z0-9]+", "_", str(raw_source).strip().lower()).strip("_")
+        source_attr = _SOURCE_FIELD_ALIASES.get(source_norm)
+        if not source_attr:
+            continue
+
+        mapped_val = _safe_extracted_val(getattr(row, source_attr, None))
+        if mapped_val is None or str(mapped_val).strip() == "":
+            continue
+
+        if target == "billing_item":
+            cleaned = clean_suggested_billing_item(str(mapped_val))
+            r_item.billing_item = format_billing_item_title_case(cleaned or str(mapped_val))
+        elif target == "supplier_product_code":
+            r_item.supplier_product_code = str(mapped_val).strip()
+        elif target == "hsn_code":
+            r_item.hsn_code = str(mapped_val).strip()
+        elif target == "mrp":
+            num = _safe_extracted_float(mapped_val)
+            if num is not None:
+                r_item.mrp = num
+        elif target == "purchase_rate":
+            num = _safe_extracted_float(mapped_val)
+            if num is not None:
+                r_item.purchase_rate = num
+        elif target == "landing_price":
+            num = _safe_extracted_float(mapped_val)
+            if num is not None:
+                r_item.landing_price = num
+        elif target == "discount":
+            num = _safe_extracted_float(mapped_val)
+            if num is not None:
+                r_item.discount = num
+                custom_attrs["discount"] = mapped_val
+        elif target in ("article", "article_no", "article_number"):
+            custom_attrs["article_no"] = str(mapped_val).strip()
+        elif target in ("batch", "batch_no", "batch_number"):
+            custom_attrs["batch_no"] = str(mapped_val).strip()
+        elif target in ("serial", "serial_no", "serial_number"):
+            custom_attrs["serial_no"] = str(mapped_val).strip()
+        else:
+            custom_attrs[target] = mapped_val
+
+
+def _build_receiving_item_from_row(
+    *,
+    session_id: int,
+    bill_row_idx: int,
+    current_page_number: int,
+    preferred_template_id: int | None,
+    row: Any,
+    structured_aliases: dict[str, str] | None,
+) -> ReceivingItem:
+    custom_attrs: dict[str, Any] = {}
+    for key in [
+        "brand",
+        "size",
+        "color",
+        "article_number",
+        "batch_number",
+        "expiry",
+        "serial_number",
+        "manufacturer",
+        "design",
+        "model_no",
+        "discount",
+    ]:
+        val = getattr(row, key, None)
+        extracted_v = _safe_extracted_val(val)
+        if val is not None and extracted_v is not None:
+            target_key = key
+            if key == "article_number":
+                target_key = "article_no"
+            elif key == "batch_number":
+                target_key = "batch_no"
+            elif key == "serial_number":
+                target_key = "serial_no"
+            custom_attrs[target_key] = extracted_v
+
+    raw_desc_val = _safe_extracted_val(row.raw_description)
+    norm_desc_val = _safe_extracted_val(row.normalized_description)
+    suggested_val = _safe_extracted_val(row.suggested_billing_item)
+    cleaned_billing = clean_suggested_billing_item(str(suggested_val)) if suggested_val is not None else None
+    formatted_billing = format_billing_item_title_case(cleaned_billing) if cleaned_billing else None
+
+    src_row_val = _safe_extracted_val(row.source_row_number)
+    sup_code_val = _safe_extracted_val(row.supplier_product_code)
+    hsn_val = _safe_extracted_val(row.hsn_code)
+
+    r_item = ReceivingItem(
+        session_id=session_id,
+        template_id=preferred_template_id,
+        bill_row_number=bill_row_idx,
+        source_row_number=str(src_row_val) if src_row_val is not None else None,
+        source_row_inferred=False,
+        source_page_number=current_page_number,
+        raw_description=str(raw_desc_val) if raw_desc_val is not None else None,
+        normalized_description=str(norm_desc_val)
+        if norm_desc_val is not None
+        else (str(raw_desc_val) if raw_desc_val is not None else None),
+        billing_item=formatted_billing,
+        supplier_product_code=str(sup_code_val) if sup_code_val is not None else None,
+        hsn_code=str(hsn_val) if hsn_val is not None else None,
+    )
+
+    unit_raw_val = _safe_extracted_val(row.unit)
+    unit_raw = str(unit_raw_val).strip() if unit_raw_val is not None else None
+    expected_qty_val = _safe_extracted_float(_safe_extracted_val(row.quantity))
+    purchase_rate_val = _safe_extracted_float(_safe_extracted_val(row.purchase_rate))
+    mrp_val = _safe_extracted_float(_safe_extracted_val(row.mrp))
+    discount_val = _safe_extracted_float(_safe_extracted_val(row.discount))
+    line_amount_val = _safe_extracted_float(_safe_extracted_val(row.line_amount))
+
+    if _is_dozen_unit(unit_raw):
+        if expected_qty_val is not None:
+            expected_qty_val = expected_qty_val * 12
+            if expected_qty_val.is_integer():
+                expected_qty_val = float(int(expected_qty_val))
+        if purchase_rate_val is not None and purchase_rate_val > 0:
+            purchase_rate_val = round(purchase_rate_val / 12, 2)
+        if mrp_val is not None and mrp_val > 0:
+            mrp_val = round(mrp_val / 12, 2)
+        unit_raw = "PCS"
+
+    r_item.expected_qty = expected_qty_val
+    r_item.unit = unit_raw
+    r_item.purchase_rate = purchase_rate_val
+    r_item.mrp = mrp_val
+    r_item.discount = discount_val
+    r_item.line_amount = line_amount_val
+
+    # Apply explicit supplier column mappings before deriving landing_price
+    _apply_structured_column_mappings(row, structured_aliases, custom_attrs, r_item)
+
+    if r_item.landing_price is None:
+        if r_item.line_amount is not None and r_item.expected_qty is not None and float(r_item.expected_qty) > 0:
+            r_item.landing_price = round(float(r_item.line_amount) / float(r_item.expected_qty), 2)
+        elif r_item.purchase_rate is not None and r_item.discount is not None:
+            r_item.landing_price = round(float(r_item.purchase_rate) * (1.0 - float(r_item.discount) / 100.0), 2)
+        elif r_item.purchase_rate is not None:
+            r_item.landing_price = float(r_item.purchase_rate)
+
+    r_item.extracted_attributes = json.dumps(custom_attrs)
+    r_item.extracted_payload = row.model_dump_json()
+    r_item.extraction_confidence = 0.0
+    return r_item
 
 def start_extraction_job(
     db: Session,
@@ -173,75 +400,14 @@ def _run_extraction_task(job_id: int, session_id: int, file_paths: list[str], mi
             for page in result.document.pages:
                 current_page_number = max_page + page.page_number
                 for row in page.rows:
-                    
-                    def safe_val(field):
-                        if field is None: return None
-                        v = field.value if hasattr(field, 'value') else field
-                        if isinstance(v, float) and v.is_integer():
-                            return int(v)
-                        return v
-                        
-                    def safe_float(val):
-                        if val is None: return None
-                        if isinstance(val, (int, float)): return float(val)
-                        if isinstance(val, str):
-                            try:
-                                return float(val.replace(',', ''))
-                            except ValueError:
-                                pass
-                        return None
-                        
-                    custom_attrs = {}
-                    for key in ["brand", "size", "color", "article_number", "batch_number", "expiry", "serial_number", "manufacturer", "design", "model_no", "discount"]:
-                        val = getattr(row, key, None)
-                        if val is not None and safe_val(val) is not None:
-                            # Map AI's verbose names to LabelDraft semantic keys
-                            target_key = key
-                            if key == "article_number": target_key = "article_no"
-                            elif key == "batch_number": target_key = "batch_no"
-                            elif key == "serial_number": target_key = "serial_no"
-                            
-                            custom_attrs[target_key] = safe_val(val)
-
-                    r_item = ReceivingItem(
+                    r_item = _build_receiving_item_from_row(
                         session_id=session_id,
-                        template_id=preferred_template_id,
-                        bill_row_number=bill_row_idx,
-                        source_row_number=str(safe_val(row.source_row_number)) if safe_val(row.source_row_number) is not None else None,
-                        source_row_inferred=False, 
-                        source_page_number=current_page_number,
-                        raw_description=str(safe_val(row.raw_description)) if safe_val(row.raw_description) is not None else None,
-                        normalized_description=str(safe_val(row.normalized_description)) if safe_val(row.normalized_description) is not None else (str(safe_val(row.raw_description)) if safe_val(row.raw_description) is not None else None),
-                        billing_item=clean_suggested_billing_item(str(safe_val(row.suggested_billing_item))) if safe_val(row.suggested_billing_item) is not None else None,
-                        supplier_product_code=str(safe_val(row.supplier_product_code)) if safe_val(row.supplier_product_code) is not None else None,
-                        hsn_code=str(safe_val(row.hsn_code)) if safe_val(row.hsn_code) is not None else None,
+                        bill_row_idx=bill_row_idx,
+                        current_page_number=current_page_number,
+                        preferred_template_id=preferred_template_id,
+                        row=row,
+                        structured_aliases=structured_aliases,
                     )
-                    
-                    unit_raw = str(safe_val(row.unit)).strip() if safe_val(row.unit) is not None else None
-                    expected_qty_val = safe_float(safe_val(row.quantity))
-                    purchase_rate_val = safe_float(safe_val(row.purchase_rate))
-                    mrp_val = safe_float(safe_val(row.mrp))
-
-                    # Fallback check: If unit is still explicitly DOZ/DOZEN/DZN/DZ, convert to PCS
-                    if unit_raw and unit_raw.upper() in ["DOZ", "DOZEN", "DZN", "DZ"]:
-                        if expected_qty_val is not None:
-                            expected_qty_val = expected_qty_val * 12
-                            if expected_qty_val.is_integer():
-                                expected_qty_val = float(int(expected_qty_val))
-                        if purchase_rate_val is not None and purchase_rate_val > 0:
-                            purchase_rate_val = round(purchase_rate_val / 12, 2)
-                        if mrp_val is not None and mrp_val > 0:
-                            mrp_val = round(mrp_val / 12, 2)
-                        unit_raw = "PCS"
-
-                    r_item.expected_qty = expected_qty_val
-                    r_item.unit = unit_raw
-                    r_item.purchase_rate = purchase_rate_val
-                    r_item.mrp = mrp_val
-                    r_item.line_amount = safe_float(safe_val(row.line_amount))
-                    r_item.extracted_attributes = json.dumps(custom_attrs)
-                    r_item.extracted_payload = row.model_dump_json() # Full Document AI row JSON
-                    r_item.extraction_confidence = 0.0
                     db.add(r_item)
                     bill_row_idx += 1
             

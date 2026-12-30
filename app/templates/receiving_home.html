@@ -40,12 +40,23 @@
       </div>
       
       <div style="margin-top: 1rem;">
-        <label>AI Column Aliases JSON (Optional)</label><br>
-        <textarea name="structured_aliases" id="structured_aliases" style="width: 100%; height: 60px; padding: 0.5rem; font-family: monospace;" placeholder='{"purchase_rate": "Net Rate", "brand": "Mfg"}'></textarea>
+        <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 0.4rem;">
+          <label style="margin: 0;">Column Mapping (Optional — map a bill/Gemini column to our field)</label>
+          <div style="display: flex; gap: 0.5rem; align-items: center;">
+            <button type="button" id="btn-add-mapping" class="button outline" style="padding: 0.25rem 0.6rem; font-size: 0.8rem;">+ Add Mapping</button>
+            <button type="button" id="btn-toggle-raw-aliases" class="button outline" style="padding: 0.25rem 0.6rem; font-size: 0.75rem; opacity: 0.75;">Raw JSON</button>
+          </div>
+        </div>
+        <div id="column-mappings-list" style="display: flex; flex-direction: column; gap: 0.4rem;"></div>
+        <textarea name="structured_aliases" id="structured_aliases" hidden style="width: 100%; height: 60px; padding: 0.5rem; margin-top: 0.4rem; font-family: monospace;" placeholder='{"article_no": "source_row_number"}'></textarea>
       </div>
 
-      <button type="submit" class="button primary" style="margin-top: 1rem;">CREATE SESSION</button>
-      <button type="button" class="button outline" style="margin-top: 1rem; margin-left: 0.5rem;" onclick="document.getElementById('new-session-form').hidden = true;">CANCEL</button>
+      <div style="display: flex; gap: 0.5rem; flex-wrap: wrap; align-items: center; margin-top: 1rem;">
+        <button type="submit" class="button primary">CREATE SESSION</button>
+        <button type="button" id="btn-save-supplier-ai" class="button outline">SAVE SUPPLIER SETTINGS</button>
+        <button type="button" class="button outline" onclick="document.getElementById('new-session-form').hidden = true;">CANCEL</button>
+        <span id="supplier-save-status" style="font-size: 0.85rem; color: #16a34a; font-weight: 600;"></span>
+      </div>
     </form>
   </div>
 
@@ -101,44 +112,210 @@
   const extractionNotes = document.getElementById('extraction_notes');
   const structuredAliases = document.getElementById('structured_aliases');
   const supplierList = document.getElementById('supplier_list');
+  const mappingsList = document.getElementById('column-mappings-list');
+  const btnAddMapping = document.getElementById('btn-add-mapping');
+  const btnToggleRawAliases = document.getElementById('btn-toggle-raw-aliases');
+  const btnSaveSupplierAi = document.getElementById('btn-save-supplier-ai');
+  const supplierSaveStatus = document.getElementById('supplier-save-status');
 
-  function updateSupplierSettings() {
-    const val = supplierInput.value;
-    const options = supplierList.options;
-    let found = false;
-    for (let i = 0; i < options.length; i++) {
-      if (options[i].value === val) {
-        extractionNotes.value = options[i].getAttribute('data-notes') || "";
-        structuredAliases.value = options[i].getAttribute('data-aliases') || "";
-        found = true;
-        break;
+  const SOURCE_COLUMN_OPTIONS = [
+    { value: 'source_row_number', label: 'Bill Serial No (1, 2, 3...)' },
+    { value: 'serial_number', label: 'Printed Serial No' },
+    { value: 'article_number', label: 'Article No' },
+    { value: 'supplier_product_code', label: 'Item / Supplier Code' },
+    { value: 'raw_description', label: 'Item Description' },
+    { value: 'purchase_rate', label: 'Purchase Rate' },
+    { value: 'mrp', label: 'MRP' },
+    { value: 'discount', label: 'Discount %' },
+    { value: 'line_amount', label: 'Net Line Amount' },
+    { value: 'quantity', label: 'Quantity' },
+    { value: 'unit', label: 'Unit' },
+    { value: 'brand', label: 'Brand' },
+    { value: 'design', label: 'Design' },
+    { value: 'model_no', label: 'Model No' },
+    { value: 'size', label: 'Size' },
+    { value: 'batch_number', label: 'Batch No' },
+    { value: 'hsn_code', label: 'HSN Code' },
+    { value: '__custom__', label: 'Custom Column Name on Bill...' }
+  ];
+
+  const TARGET_FIELD_OPTIONS = [
+    { value: 'article_no', label: 'Article No' },
+    { value: 'billing_item', label: 'Billing Item' },
+    { value: 'mrp', label: 'MRP' },
+    { value: 'purchase_rate', label: 'Purchase Rate' },
+    { value: 'landing_price', label: 'Landing Price' },
+    { value: 'discount', label: 'Discount %' },
+    { value: 'supplier_product_code', label: 'Code (Grid)' },
+    { value: 'brand', label: 'Brand' },
+    { value: 'design', label: 'Design' },
+    { value: 'size', label: 'Size' },
+    { value: 'model_no', label: 'Model No' },
+    { value: 'batch_no', label: 'Batch No' },
+    { value: 'expiry', label: 'Expiry' },
+    { value: 'serial_no', label: 'Serial No' },
+    { value: 'hsn_code', label: 'HSN Code' }
+  ];
+
+  function syncAliasesFromRows() {
+    const map = {};
+    mappingsList.querySelectorAll('.mapping-row').forEach(row => {
+      const srcSelect = row.querySelector('.map-source');
+      const customSrc = row.querySelector('.map-custom-source');
+      const tgtSelect = row.querySelector('.map-target');
+      const srcVal = srcSelect.value === '__custom__' ? customSrc.value.trim() : srcSelect.value.trim();
+      const tgtVal = tgtSelect.value.trim();
+      if (srcVal && tgtVal) {
+        map[tgtVal] = srcVal;
       }
+    });
+    structuredAliases.value = Object.keys(map).length > 0 ? JSON.stringify(map) : '';
+  }
+
+  function addMappingRow(targetVal = 'article_no', sourceVal = 'source_row_number') {
+    const row = document.createElement('div');
+    row.className = 'mapping-row';
+    row.style.cssText = 'display: flex; gap: 0.4rem; align-items: center; flex-wrap: wrap;';
+
+    const srcSelect = document.createElement('select');
+    srcSelect.className = 'map-source';
+    srcSelect.style.cssText = 'padding: 0.35rem 0.5rem; flex: 1; min-width: 170px;';
+    SOURCE_COLUMN_OPTIONS.forEach(opt => {
+      const o = document.createElement('option');
+      o.value = opt.value;
+      o.textContent = opt.label;
+      srcSelect.appendChild(o);
+    });
+
+    const customInput = document.createElement('input');
+    customInput.type = 'text';
+    customInput.className = 'map-custom-source';
+    customInput.placeholder = 'Exact bill header (e.g. Net Rate)';
+    customInput.style.cssText = 'padding: 0.35rem 0.5rem; flex: 1; min-width: 150px;';
+
+    const knownSource = SOURCE_COLUMN_OPTIONS.some(opt => opt.value !== '__custom__' && opt.value === sourceVal);
+    if (knownSource) {
+      srcSelect.value = sourceVal;
+      customInput.hidden = true;
+    } else {
+      srcSelect.value = '__custom__';
+      customInput.value = sourceVal || '';
+      customInput.hidden = false;
     }
-    // If exact match not found (i.e. typing a new supplier), clear boxes
-    if (!found && val.trim() !== "") {
-        // Wait, if they are currently typing, we shouldn't wipe out what they might have started typing in the notes box.
-        // Actually, it's safer to only clear if we are reacting to a change away from a known supplier.
-        // The instructions said "if i add a new one keep the box blank".
+
+    const arrow = document.createElement('span');
+    arrow.textContent = '→';
+    arrow.style.fontWeight = 'bold';
+
+    const tgtSelect = document.createElement('select');
+    tgtSelect.className = 'map-target';
+    tgtSelect.style.cssText = 'padding: 0.35rem 0.5rem; flex: 1; min-width: 150px;';
+    TARGET_FIELD_OPTIONS.forEach(opt => {
+      const o = document.createElement('option');
+      o.value = opt.value;
+      o.textContent = opt.label;
+      tgtSelect.appendChild(o);
+    });
+    if (!TARGET_FIELD_OPTIONS.some(opt => opt.value === targetVal) && targetVal) {
+      const extra = document.createElement('option');
+      extra.value = targetVal;
+      extra.textContent = targetVal;
+      tgtSelect.appendChild(extra);
+    }
+    tgtSelect.value = targetVal || 'article_no';
+
+    const removeBtn = document.createElement('button');
+    removeBtn.type = 'button';
+    removeBtn.textContent = '✕';
+    removeBtn.className = 'button outline';
+    removeBtn.style.cssText = 'padding: 0.25rem 0.55rem; color: #ff3b30; border-color: #ff3b30;';
+
+    srcSelect.addEventListener('change', () => {
+      customInput.hidden = srcSelect.value !== '__custom__';
+      syncAliasesFromRows();
+    });
+    customInput.addEventListener('input', syncAliasesFromRows);
+    tgtSelect.addEventListener('change', syncAliasesFromRows);
+    removeBtn.addEventListener('click', () => {
+      row.remove();
+      syncAliasesFromRows();
+    });
+
+    row.append(srcSelect, customInput, arrow, tgtSelect, removeBtn);
+    mappingsList.appendChild(row);
+    syncAliasesFromRows();
+  }
+
+  function renderMappingsFromJson(rawJson) {
+    mappingsList.innerHTML = '';
+    if (!rawJson || !rawJson.trim()) return;
+    try {
+      const parsed = JSON.parse(rawJson);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        Object.entries(parsed).forEach(([tgt, src]) => {
+          addMappingRow(String(tgt), String(src));
+        });
+      }
+    } catch (_) {
+      // Keep raw JSON visible if malformed
+      structuredAliases.hidden = false;
     }
   }
 
-  // Handle selection from dropdown
+  btnAddMapping.addEventListener('click', () => addMappingRow('article_no', 'source_row_number'));
+  btnToggleRawAliases.addEventListener('click', () => {
+    structuredAliases.hidden = !structuredAliases.hidden;
+  });
+  structuredAliases.addEventListener('change', () => renderMappingsFromJson(structuredAliases.value));
+
   supplierInput.addEventListener('input', (e) => {
-    // If it's not a direct keystroke (like selecting from datalist), or if it matches exactly
     const val = e.target.value;
     const options = supplierList.options;
     for (let i = 0; i < options.length; i++) {
       if (options[i].value === val) {
         extractionNotes.value = options[i].getAttribute('data-notes') || "";
-        structuredAliases.value = options[i].getAttribute('data-aliases') || "";
+        const rawAliases = options[i].getAttribute('data-aliases') || "";
+        structuredAliases.value = rawAliases;
+        renderMappingsFromJson(rawAliases);
+        supplierSaveStatus.textContent = '';
         return;
       }
     }
   });
 
-  // We only populate on exact match from datalist.
-  // We intentionally do not clear the fields on 'change' or 'blur' if a match is not found,
-  // because the user might have manually typed notes for a new supplier and is just fixing a typo
-  // in the supplier name field.
+  btnSaveSupplierAi.addEventListener('click', async () => {
+    const supName = supplierInput.value.trim();
+    if (!supName) {
+      alert('Enter or select a Supplier Name first.');
+      return;
+    }
+    syncAliasesFromRows();
+    const formData = new FormData();
+    formData.append('supplier_name', supName);
+    formData.append('extraction_notes', extractionNotes.value);
+    formData.append('structured_aliases', structuredAliases.value);
+    btnSaveSupplierAi.disabled = true;
+    supplierSaveStatus.textContent = 'Saving...';
+    try {
+      const res = await fetch('/receiving/suppliers/ai-settings', { method: 'POST', body: formData });
+      if (!res.ok) throw new Error((await res.json()).detail || 'Failed to save');
+      const saved = await res.json();
+      let matchedOpt = Array.from(supplierList.options).find(o => o.value === saved.name);
+      if (!matchedOpt) {
+        matchedOpt = document.createElement('option');
+        matchedOpt.value = saved.name;
+        supplierList.appendChild(matchedOpt);
+      }
+      matchedOpt.setAttribute('data-notes', saved.extraction_notes || '');
+      matchedOpt.setAttribute('data-aliases', saved.structured_aliases || '');
+      supplierSaveStatus.style.color = '#16a34a';
+      supplierSaveStatus.textContent = 'Saved!';
+    } catch (err) {
+      supplierSaveStatus.style.color = '#ff3b30';
+      supplierSaveStatus.textContent = err.message;
+    } finally {
+      btnSaveSupplierAi.disabled = false;
+    }
+  });
 </script>
 {% endblock %}

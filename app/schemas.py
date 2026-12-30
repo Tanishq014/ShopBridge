@@ -87,6 +87,8 @@ class SupplierBase(BaseModel):
 
 class SupplierRead(SupplierBase):
     id: int
+    extraction_notes: Optional[str] = None
+    structured_aliases: Optional[str] = None
     created_at: datetime
     model_config = ConfigDict(from_attributes=True)
 
