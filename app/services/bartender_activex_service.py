@@ -15,9 +15,11 @@ from app.services.field_config import normalize_field_name
 
 try:
     import pythoncom  # type: ignore
+    import win32print  # type: ignore
     from win32com.client import VARIANT  # type: ignore
 except ImportError:
     pythoncom = None
+    win32print = None
     VARIANT = None
 
 
@@ -399,6 +401,63 @@ def validate_template_barcode_fit(template_path: Path | str, values: dict[str, s
             barcode_value,
         )
 
+
+_PRINTER_STATUS_PAUSED = 0x00000001
+_PRINTER_CONTROL_RESUME = 2
+
+
+def _ensure_windows_printer_ready(bt_format: Any) -> None:
+    if os.name != "nt" or win32print is None:
+        return
+
+    try:
+        print_setup = getattr(bt_format, "PrintSetup", None)
+        printer_name = str(getattr(print_setup, "Printer", "") or "").strip()
+    except Exception:
+        return
+
+    if not printer_name:
+        return
+
+    handle = None
+    try:
+        handle = win32print.OpenPrinter(printer_name)
+        info = win32print.GetPrinter(handle, 2)
+        status = int(info.get("Status") or 0)
+        if status & _PRINTER_STATUS_PAUSED:
+            try:
+                win32print.SetPrinter(handle, 0, None, _PRINTER_CONTROL_RESUME)
+                refreshed = win32print.GetPrinter(handle, 2)
+                status = int(refreshed.get("Status") or 0)
+            except Exception as exc:
+                raise BarTenderActiveXError(
+                    f"Printer '{printer_name}' is paused in Windows and could not be resumed: {exc}",
+                    retryable=False,
+                ) from exc
+            if status & _PRINTER_STATUS_PAUSED:
+                raise BarTenderActiveXError(
+                    f"Printer '{printer_name}' is paused in Windows. Resume it in Print Queue and retry.",
+                    retryable=False,
+                )
+    except BarTenderActiveXError:
+        raise
+    except Exception as exc:
+        err_code = getattr(exc, "winerror", None)
+        if err_code is None and getattr(exc, "args", ()):
+            err_code = exc.args[0]
+        if err_code == 1801:
+            raise BarTenderActiveXError(
+                f"Printer '{printer_name}' was not found in Windows. Check the USB cable and printer power.",
+                retryable=False,
+            ) from exc
+        logger.warning("Could not query Windows printer '%s': %s", printer_name, exc)
+    finally:
+        if handle is not None:
+            try:
+                win32print.ClosePrinter(handle)
+            except Exception:
+                pass
+
 def _actual_named_substring_names(bt_format: Any, template_path: str) -> list[str]:
     if template_path in _TEMPLATE_FIELD_CACHE:
         return _TEMPLATE_FIELD_CACHE[template_path]
@@ -484,6 +543,7 @@ def print_with_named_substrings(
         def _print(bt_format: Any) -> dict[str, object]:
             clean_values = _values_for_actual_template_fields(bt_format, values, str(path))
             validate_template_barcode_fit(path, clean_values)
+            _ensure_windows_printer_ready(bt_format)
             for field_name, field_value in clean_values.items():
                 try:
                     bt_format.SetNamedSubStringValue(field_name, field_value)

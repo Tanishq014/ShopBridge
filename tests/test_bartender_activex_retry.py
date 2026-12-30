@@ -351,6 +351,46 @@ def test_narrow_template_defaults_gt7_to_6_char_barcode(monkeypatch):
     db.close()
 
 
+def test_ensure_windows_printer_ready_resumes_paused_and_rejects_missing(monkeypatch):
+    calls = {"resumed": 0, "closed": 0}
+
+    class FakeWin32Print:
+        def OpenPrinter(self, name):
+            if name == "MissingPrinter":
+                raise OSError(1801, "The printer name is invalid")
+            return f"handle:{name}"
+
+        def GetPrinter(self, handle, level):
+            if calls["resumed"] == 0:
+                return {"Status": bts._PRINTER_STATUS_PAUSED}
+            return {"Status": 0}
+
+        def SetPrinter(self, handle, level, data, cmd):
+            if cmd == bts._PRINTER_CONTROL_RESUME:
+                calls["resumed"] += 1
+
+        def ClosePrinter(self, handle):
+            calls["closed"] += 1
+
+    monkeypatch.setattr(bts, "win32print", FakeWin32Print())
+    monkeypatch.setattr(bts.os, "name", "nt")
+
+    bts._ensure_windows_printer_ready(SimpleNamespace(PrintSetup=SimpleNamespace(Printer="SNBC TVSE LP 46 NEO BPLE")))
+    assert calls["resumed"] == 1
+    assert calls["closed"] == 1
+
+    missing_exc = OSError("The printer name is invalid")
+    missing_exc.winerror = 1801
+
+    class MissingWin32Print(FakeWin32Print):
+        def OpenPrinter(self, name):
+            raise missing_exc
+
+    monkeypatch.setattr(bts, "win32print", MissingWin32Print())
+    with pytest.raises(bts.BarTenderActiveXError, match="was not found in Windows"):
+        bts._ensure_windows_printer_ready(SimpleNamespace(PrintSetup=SimpleNamespace(Printer="MissingPrinter")))
+
+
 def test_redirect_and_phone_json_expose_pending_csv_fallback_errors():
     from app.services.workflow.print_service import new_stock_print_redirect_url
     from app.routes.workflow import _print_status_message
