@@ -37,7 +37,7 @@ class GeminiProvider(ExtractionProvider):
 
     @property
     def provider_version(self) -> str:
-        return "gemini-3.6-flash"
+        return "gemini-3.5-flash"
 
     def extract_invoice(
         self,
@@ -153,7 +153,7 @@ class GeminiProvider(ExtractionProvider):
                 print(f"[Gemini] Generating structured output for Page {page_num}/{len(file_objs)}...")
                 
                 # 3. Call the model with Structured Outputs for a SINGLE PAGE
-                models_to_try = ["gemini-3.6-flash", "gemini-3.5-flash"]
+                models_to_try = ["gemini-3.5-flash", "gemini-2.5-flash", "gemini-3-flash-preview"]
                 
                 response = None
                 for model_name in models_to_try:
@@ -180,7 +180,10 @@ class GeminiProvider(ExtractionProvider):
                             break
                         except Exception as e:
                             err_str = str(e).lower()
-                            if "503" in err_str or "429" in err_str or "unavailable" in err_str or "quota" in err_str or "not found" in err_str:
+                            if "not found" in err_str or "404" in err_str:
+                                print(f"[Gemini] [WARN] Model {model_name} not available ({e}); switching to next fallback immediately.")
+                                break
+                            if "503" in err_str or "429" in err_str or "unavailable" in err_str or "quota" in err_str:
                                 if attempt == max_retries - 1:
                                     print(f"[Gemini] [WARN] Model {model_name} failed all {max_retries} attempts. Last error: {e}")
                                 else:
