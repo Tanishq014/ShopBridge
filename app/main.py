@@ -24,7 +24,7 @@ async def lifespan(app: FastAPI):
         cutoff_date = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(days=20)
         # We must use ORM delete to trigger 'delete-orphan' cascade on SaleItem
         from sqlalchemy import select, update
-        from app.models import PosCart
+        from app.models import PosCart, PosCartItem
         old_sales = db.scalars(select(Sale).where(Sale.created_at < cutoff_date)).all()
         count = len(old_sales)
         if count > 0:
@@ -34,6 +34,16 @@ async def lifespan(app: FastAPI):
                 db.delete(sale)
             db.commit()
             logging.info(f"Auto-deleted {count} old bills on startup.")
+
+        # Purge discarded and checked-out POS carts and their orphaned items
+        stale_cart_ids = db.scalars(
+            select(PosCart.id).where(PosCart.status.in_(["discarded", "checked_out"]))
+        ).all()
+        if stale_cart_ids:
+            db.execute(PosCartItem.__table__.delete().where(PosCartItem.cart_id.in_(stale_cart_ids)))
+            db.execute(PosCart.__table__.delete().where(PosCart.id.in_(stale_cart_ids)))
+            db.commit()
+            logging.info(f"Purged {len(stale_cart_ids)} discarded/checked-out POS carts on startup.")
     except Exception as e:
         logging.error(f"Failed to auto-delete old bills on startup: {e}")
         db.rollback()
@@ -57,15 +67,22 @@ logging.getLogger("uvicorn.access").addFilter(_SuppressPosCartAccessLogs())
 
 
 def _is_pos_cart_mutation(path: str, method: str) -> bool:
-    if method.upper() == "GET" and path in {"/pos", "/pos/cart/held"}:
+    upper_method = method.upper()
+    if upper_method == "GET" and path in {"/pos", "/pos/cart", "/pos/cart/held"}:
         return True
-    if method.upper() not in {"POST", "PUT", "PATCH", "DELETE"}:
+    if upper_method not in {"POST", "PUT", "PATCH", "DELETE"}:
         return False
-    return (
+    if (
         path == "/pos/scan"
         or path.startswith("/pos/cart")
         or path.startswith("/pos/checkout")
-    )
+    ):
+        return True
+    if path == "/sales/bulk-delete" or (path.startswith("/sales/") and path.endswith("/delete")):
+        return True
+    if path == "/variants/bulk-delete" or (path.startswith("/variants/") and path.endswith("/delete")):
+        return True
+    return False
 
 
 @app.middleware("http")

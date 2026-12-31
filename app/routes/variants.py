@@ -1,6 +1,7 @@
 from decimal import Decimal, InvalidOperation
 
 from fastapi import APIRouter, Depends, Form, Request
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import HTMLResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
 from sqlalchemy import delete, select
@@ -151,13 +152,7 @@ def create_variant(
     return RedirectResponse("/variants", status_code=303)
 
 
-@router.post("/bulk-delete")
-async def bulk_delete_variants_async(request: Request, db: Session = Depends(get_db)):
-    form = await request.form()
-    variant_ids = _parse_int_ids(form.getlist("variant_ids"))
-    if not variant_ids:
-        return RedirectResponse("/variants", status_code=303)
-
+def _bulk_delete_variants_sync(variant_ids: list[int], db: Session) -> tuple[int, int]:
     deleted = 0
     skipped = 0
     for variant_id in variant_ids:
@@ -175,6 +170,17 @@ async def bulk_delete_variants_async(request: Request, db: Session = Depends(get
         deleted += 1
 
     db.commit()
+    return deleted, skipped
+
+
+@router.post("/bulk-delete")
+async def bulk_delete_variants_async(request: Request, db: Session = Depends(get_db)):
+    form = await request.form()
+    variant_ids = _parse_int_ids(form.getlist("variant_ids"))
+    if not variant_ids:
+        return RedirectResponse("/variants", status_code=303)
+
+    deleted, skipped = await run_in_threadpool(_bulk_delete_variants_sync, variant_ids, db)
     url = str(request.url_for("list_variants")) + f"?deleted={deleted}"
     if skipped:
         url += f"&skipped={skipped}"

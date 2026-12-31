@@ -144,7 +144,8 @@ def checkout_cart(
     ).rowcount
     if updated_rows == 0:
         raise CheckoutError("Cart is already being checked out.")
-    cart.status = "checking_out"
+    db.commit()
+    db.refresh(cart)
 
     try:
         sale_items, subtotal = _build_sale_items(db, cart)
@@ -180,6 +181,7 @@ def checkout_cart(
                 return sale
             except IntegrityError:
                 db.rollback()
+                db.refresh(cart)
                 sale_items = [
                     SaleItem(
                         label_variant_id=item.label_variant_id,
@@ -194,23 +196,17 @@ def checkout_cart(
                     )
                     for item in sale_items
                 ]
-                
-                # Reset atomic lock for retry
-                db.execute(
-                    update(PosCart)
-                    .where(PosCart.id == cart.id)
-                    .values(status="active")
-                )
-                cart.status = "active"
 
         raise CheckoutError("Could not generate a unique bill number. Try checkout again.")
     except Exception:
+        db.rollback()
         db.execute(
             update(PosCart)
-            .where(PosCart.id == cart.id)
+            .where(PosCart.id == cart.id, PosCart.status == "checking_out")
             .values(status="active")
         )
-        cart.status = "active"
+        db.commit()
+        db.refresh(cart)
         raise
 
 
@@ -236,7 +232,8 @@ def save_sale_edit_cart(
     ).rowcount
     if updated_rows == 0:
         raise CheckoutError("Cart is already being checked out.")
-    cart.status = "checking_out"
+    db.commit()
+    db.refresh(cart)
 
     try:
         sale = db.get(Sale, cart.source_sale_id)
@@ -249,9 +246,10 @@ def save_sale_edit_cart(
         parsed_date = _parse_bill_date(bill_date)
         buyer = _clean_buyer_name(buyer_name)
 
-        for existing_item in sale.items:
+        for existing_item in list(sale.items):
             db.delete(existing_item)
-        
+        db.flush()
+
         sale.items = sale_items
         sale.subtotal = money(subtotal)
         sale.total = money(subtotal)
@@ -268,12 +266,14 @@ def save_sale_edit_cart(
         db.refresh(sale)
         return sale
     except Exception:
+        db.rollback()
         db.execute(
             update(PosCart)
-            .where(PosCart.id == cart.id)
+            .where(PosCart.id == cart.id, PosCart.status == "checking_out")
             .values(status="active")
         )
-        cart.status = "active"
+        db.commit()
+        db.refresh(cart)
         raise
 
 

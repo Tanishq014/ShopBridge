@@ -8,6 +8,7 @@ from decimal import Decimal, InvalidOperation
 from urllib.parse import urlencode
 
 from fastapi import APIRouter, Depends, Form, Query, Request
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from fastapi.templating import Jinja2Templates
 from sqlalchemy import func, or_, select
@@ -95,6 +96,14 @@ def _line_tally_name(item: PosCartItem) -> str:
     return variant.family.tally_stock_item_name if variant and variant.family and variant.family.tally_stock_item_name else ""
 
 
+def _purge_cart(db: Session, cart: PosCart) -> None:
+    cart_id = cart.id
+    if cart in db:
+        db.expunge(cart)
+    db.execute(PosCartItem.__table__.delete().where(PosCartItem.cart_id == cart_id))
+    db.execute(PosCart.__table__.delete().where(PosCart.id == cart_id))
+
+
 def _find_active_cart(db: Session, *, normalize_duplicates: bool = False) -> PosCart | None:
     active_carts = db.execute(
         select(PosCart)
@@ -111,9 +120,9 @@ def _find_active_cart(db: Session, *, normalize_duplicates: bool = False) -> Pos
     for stale_cart in active_carts[1:]:
         if stale_cart.cart_mode == NORMAL_CART_MODE and _cart_has_items(db, stale_cart):
             stale_cart.status = HELD_CART_STATUS
+            db.add(stale_cart)
         else:
-            stale_cart.status = DISCARDED_CART_STATUS
-        db.add(stale_cart)
+            _purge_cart(db, stale_cart)
     db.commit()
     db.refresh(current)
     logger.warning(
@@ -181,13 +190,11 @@ def _park_active_cart(db: Session, *, discard_empty: bool = True) -> PosCart | N
         return None
 
     if cart.cart_mode == SALE_COPY_CART_MODE:
-        cart.status = DISCARDED_CART_STATUS
-        db.add(cart)
+        _purge_cart(db, cart)
         return None
 
     if cart.cart_mode == SALE_EDIT_CART_MODE:
-        cart.status = DISCARDED_CART_STATUS
-        db.add(cart)
+        _purge_cart(db, cart)
         return None
 
     if cart.cart_mode == NORMAL_CART_MODE and _cart_has_items(db, cart):
@@ -196,8 +203,7 @@ def _park_active_cart(db: Session, *, discard_empty: bool = True) -> PosCart | N
         return cart
 
     if discard_empty:
-        cart.status = DISCARDED_CART_STATUS
-        db.add(cart)
+        _purge_cart(db, cart)
     return None
 
 
@@ -347,12 +353,30 @@ def _cart_item_payload(item: PosCartItem) -> dict[str, object]:
     }
 
 
+def _compute_cart_version(db: Session, cart: PosCart | None) -> tuple[str, int]:
+    if not cart:
+        return "empty", 0
+    items_summary = db.query(
+        func.count(PosCartItem.id),
+        func.coalesce(func.sum(PosCartItem.qty), 0),
+        func.coalesce(func.sum(PosCartItem.rate_snapshot * PosCartItem.qty), 0),
+        func.max(PosCartItem.updated_at),
+    ).filter(PosCartItem.cart_id == cart.id).first()
+    item_count = items_summary[0] if items_summary else 0
+    qty_sum = items_summary[1] if items_summary else 0
+    rate_sum = items_summary[2] if items_summary else 0
+    max_updated = items_summary[3] if items_summary else None
+    version_str = f"{cart.id}-{cart.cart_mode}-{cart.source_sale_id}-{item_count}-{qty_sum}-{rate_sum}-{cart.updated_at}-{max_updated}"
+    return version_str, int(item_count or 0)
+
+
 def _empty_cart_payload() -> dict[str, object]:
     return {
         "cart_id": None,
         "status": ACTIVE_CART_STATUS,
         "cart_mode": NORMAL_CART_MODE,
         "source_sale_id": None,
+        "version": "empty",
         "items": [],
         "total": "0.00",
         "count": 0,
@@ -382,6 +406,7 @@ def _cart_payload(db: Session, cart: PosCart | None = None) -> dict[str, object]
             local_created = local_datetime(sale.created_at)
             bill_date = local_created.isoformat()[:16] if local_created else None
 
+    version_str, _ = _compute_cart_version(db, cart)
     return {
         "cart_id": cart.id,
         "status": cart.status,
@@ -390,6 +415,7 @@ def _cart_payload(db: Session, cart: PosCart | None = None) -> dict[str, object]
         "source_bill_number": source_bill_number,
         "buyer_name": buyer_name,
         "bill_date": bill_date,
+        "version": version_str,
         "items": rows,
         "total": _money(total),
         "count": sum(item.qty for item in items if item.qty > 0),
@@ -537,17 +563,7 @@ def pos_cart_version(db: Session = Depends(get_db)):
     cart = _find_active_cart(db, normalize_duplicates=False)
     if not cart:
         return {"cart_id": None, "version": "empty", "count": 0}
-    items_summary = db.query(
-        func.count(PosCartItem.id),
-        func.coalesce(func.sum(PosCartItem.qty), 0),
-        func.coalesce(func.sum(PosCartItem.rate_snapshot * PosCartItem.qty), 0),
-        func.max(PosCartItem.updated_at)
-    ).filter(PosCartItem.cart_id == cart.id).first()
-    item_count = items_summary[0] if items_summary else 0
-    qty_sum = items_summary[1] if items_summary else 0
-    rate_sum = items_summary[2] if items_summary else 0
-    max_updated = items_summary[3] if items_summary else None
-    version_str = f"{cart.id}-{cart.cart_mode}-{cart.source_sale_id}-{item_count}-{qty_sum}-{rate_sum}-{cart.updated_at}-{max_updated}"
+    version_str, item_count = _compute_cart_version(db, cart)
     return {
         "cart_id": cart.id,
         "version": version_str,
@@ -555,17 +571,20 @@ def pos_cart_version(db: Session = Depends(get_db)):
     }
 
 
-@router.get("/pos/cart/held")
-def list_held_carts(db: Session = Depends(get_db)):
-    _cleanup_old_held_carts(db)
+def _held_carts_list_payload(db: Session) -> list[dict[str, object]]:
     items = _held_carts_payload(db)
     for item in items:
         item["type"] = "held"
-    return {"ok": True, "items": items}
+    return items
 
 
-@router.get("/pos/recent-sales")
-def list_recent_sales(offset: int = 0, limit: int = 20, db: Session = Depends(get_db)):
+@router.get("/pos/cart/held")
+def list_held_carts(db: Session = Depends(get_db)):
+    _cleanup_old_held_carts(db)
+    return {"ok": True, "items": _held_carts_list_payload(db)}
+
+
+def _recent_sales_payload(db: Session, *, offset: int = 0, limit: int = 20) -> tuple[list[dict[str, object]], bool]:
     sales = db.scalars(
         select(Sale)
         .options(selectinload(Sale.items))
@@ -574,12 +593,6 @@ def list_recent_sales(offset: int = 0, limit: int = 20, db: Session = Depends(ge
         .limit(limit)
     ).all()
 
-    # Only exclude sales that have a HELD sale_edit cart pointing at them.
-    # These appear in the Held section instead, so showing them in Previous Bills too
-    # would create a duplicate entry.
-    # Do NOT exclude the sale that is currently being actively edited; it must stay
-    # in Previous Bills so PgDown navigation can track position correctly and the
-    # blue .opened border indicator works.
     held_edit_sale_ids: set[int] = set(
         db.scalars(
             select(PosCart.source_sale_id)
@@ -594,7 +607,7 @@ def list_recent_sales(offset: int = 0, limit: int = 20, db: Session = Depends(ge
     items = []
     for sale in sales:
         if sale.id in held_edit_sale_ids:
-            continue  # shown in Held section instead
+            continue
         items.append({
             "type": "sale",
             "id": sale.id,
@@ -604,7 +617,13 @@ def list_recent_sales(offset: int = 0, limit: int = 20, db: Session = Depends(ge
             "total_qty": sum(item.qty for item in sale.items),
             "created_at": sale.created_at.isoformat() + "Z" if sale.created_at else "",
         })
-    return {"ok": True, "items": items, "has_more": len(sales) == limit}
+    return items, len(sales) == limit
+
+
+@router.get("/pos/recent-sales")
+def list_recent_sales(offset: int = 0, limit: int = 20, db: Session = Depends(get_db)):
+    items, has_more = _recent_sales_payload(db, offset=offset, limit=limit)
+    return {"ok": True, "items": items, "has_more": has_more}
 
 
 @router.post("/pos/cart/hold")
@@ -640,8 +659,7 @@ def resume_held_cart(
     active = _find_active_cart(db, normalize_duplicates=True)
     if active and active.id != cart.id:
         if discard_active:
-            active.status = DISCARDED_CART_STATUS
-            db.add(active)
+            _purge_cart(db, active)
         else:
             _park_active_cart(db)
 
@@ -663,8 +681,7 @@ def discard_held_cart(cart_id: int, db: Session = Depends(get_db)):
     cart = db.get(PosCart, cart_id)
     if not cart or cart.status != HELD_CART_STATUS:
         return _json_error("Held bill was not found.", status_code=404, status="not_found")
-    cart.status = DISCARDED_CART_STATUS
-    db.add(cart)
+    _purge_cart(db, cart)
     db.commit()
     _find_active_cart(db, normalize_duplicates=True)
     return {
@@ -681,8 +698,7 @@ def discard_active_cart(db: Session = Depends(get_db)):
     """Discard the active cart and return a fresh empty cart payload."""
     cart = _find_active_cart(db, normalize_duplicates=True)
     if cart:
-        cart.status = DISCARDED_CART_STATUS
-        db.add(cart)
+        _purge_cart(db, cart)
         db.commit()
     # Always return a fresh cart so the frontend has a valid cart_id to work with.
     new_cart = PosCart(status=ACTIVE_CART_STATUS, cart_mode=NORMAL_CART_MODE)
@@ -812,8 +828,7 @@ def load_sale_for_edit_in_pos_cart(sale_id: int, db: Session = Depends(get_db)):
                 active.status = HELD_CART_STATUS
                 db.add(active)
             else:
-                active.status = DISCARDED_CART_STATUS
-                db.add(active)
+                _purge_cart(db, active)
         held_edit_cart.status = ACTIVE_CART_STATUS
         db.add(held_edit_cart)
         db.commit()
@@ -1060,15 +1075,7 @@ def pos_checkout(
     return RedirectResponse(f"/sales/{sale.id}", status_code=303)
 
 
-@router.post("/pos/checkout/json")
-async def pos_checkout_json(
-    request: Request,
-    db: Session = Depends(get_db)
-):
-    try:
-        payload = await request.json()
-    except Exception:
-        payload = {}
+def _pos_checkout_json_sync(payload: dict, db: Session):
     payment = (payload.get("payment_mode") or "cash").strip().lower() or "cash"
     notes = str(payload.get("notes") or "").strip()
     upi_vpa = str(payload.get("upi_vpa") or "").strip()
@@ -1105,19 +1112,34 @@ async def pos_checkout_json(
         if exc.field_name is not None:
             extra["field_name"] = exc.field_name
         return _json_error(str(exc), status_code=400, status="checkout_error", **extra)
+    held_items = _held_carts_list_payload(db)
+    recent_items, has_more_recent = _recent_sales_payload(db, offset=0, limit=20)
     return {
         "ok": True,
         "sale_id": sale.id,
-        "bill_number": sale.bill_number
+        "bill_number": sale.bill_number,
+        "cart": _empty_cart_payload(),
+        "held_carts": held_items,
+        "recent_sales": recent_items,
+        "has_more_recent_sales": has_more_recent,
     }
 
 
-@router.post("/pos/scan")
-async def pos_scan(request: Request, db: Session = Depends(get_db)):
+@router.post("/pos/checkout/json")
+async def pos_checkout_json(
+    request: Request,
+    db: Session = Depends(get_db)
+):
     try:
         payload = await request.json()
     except Exception:
         payload = {}
+    if not isinstance(payload, dict):
+        payload = {}
+    return await run_in_threadpool(_pos_checkout_json_sync, payload, db)
+
+
+def _pos_scan_sync(payload: dict, db: Session):
     barcode = normalize_barcode(str(payload.get("barcode", "")))
     variant_id = payload.get("id")
     allow_missing_price = bool(payload.get("allow_missing_price"))
@@ -1195,13 +1217,18 @@ async def pos_scan(request: Request, db: Session = Depends(get_db)):
     }
 
 
-@router.post("/pos/lookup-barcodes")
-async def pos_lookup_barcodes(request: Request, db: Session = Depends(get_db)):
+@router.post("/pos/scan")
+async def pos_scan(request: Request, db: Session = Depends(get_db)):
     try:
         payload = await request.json()
     except Exception:
         payload = {}
+    if not isinstance(payload, dict):
+        payload = {}
+    return await run_in_threadpool(_pos_scan_sync, payload, db)
 
+
+def _pos_lookup_barcodes_sync(payload: dict, db: Session):
     seen: set[str] = set()
     candidates: list[str] = []
     for raw_candidate in payload.get("candidates", []):
@@ -1225,6 +1252,17 @@ async def pos_lookup_barcodes(request: Request, db: Session = Depends(get_db)):
                 }
             )
     return {"ok": True, "matches": matches}
+
+
+@router.post("/pos/lookup-barcodes")
+async def pos_lookup_barcodes(request: Request, db: Session = Depends(get_db)):
+    try:
+        payload = await request.json()
+    except Exception:
+        payload = {}
+    if not isinstance(payload, dict):
+        payload = {}
+    return await run_in_threadpool(_pos_lookup_barcodes_sync, payload, db)
 
 
 @router.post("/pos/cart/tally-items/{tally_item_id}/add")
@@ -1258,18 +1296,14 @@ def add_tally_item_to_cart(tally_item_id: int, db: Session = Depends(get_db)):
 
 
 @router.post("/pos/cart/manual/add")
-async def add_manual_item_to_cart(request: Request, db: Session = Depends(get_db)):
+def add_manual_item_to_cart(request: Request, db: Session = Depends(get_db)):
     return _json_error("Manual POS lines are deprecated. Scan a barcode or search a Tally item.", status_code=410, status="gone")
 
-@router.post("/pos/cart/items/{item_id}/update")
-async def update_pos_item(item_id: int, request: Request, db: Session = Depends(get_db)):
+
+def _update_pos_item_sync(item_id: int, payload: dict, db: Session):
     item = _active_cart_item_or_error(db, item_id)
     if isinstance(item, JSONResponse):
         return item
-    try:
-        payload = await request.json()
-    except Exception:
-        payload = {}
 
     if "qty" in payload:
         try:
@@ -1310,6 +1344,17 @@ async def update_pos_item(item_id: int, request: Request, db: Session = Depends(
     db.add(item)
     db.commit()
     return _cart_payload(db, item.cart)
+
+
+@router.post("/pos/cart/items/{item_id}/update")
+async def update_pos_item(item_id: int, request: Request, db: Session = Depends(get_db)):
+    try:
+        payload = await request.json()
+    except Exception:
+        payload = {}
+    if not isinstance(payload, dict):
+        payload = {}
+    return await run_in_threadpool(_update_pos_item_sync, item_id, payload, db)
 
 
 def _duplicate_variant_item(
@@ -1381,15 +1426,10 @@ def _merge_replaced_item(db: Session, *, target: PosCartItem, duplicate: PosCart
     return duplicate
 
 
-@router.post("/pos/cart/items/{item_id}/replace")
-async def replace_pos_item(item_id: int, request: Request, db: Session = Depends(get_db)):
+def _replace_pos_item_sync(item_id: int, payload: dict, db: Session):
     item = _active_cart_item_or_error(db, item_id)
     if isinstance(item, JSONResponse):
         return item
-    try:
-        payload = await request.json()
-    except Exception:
-        payload = {}
 
     barcode_raw = payload.get("barcode")
     variant = None
@@ -1440,16 +1480,27 @@ async def replace_pos_item(item_id: int, request: Request, db: Session = Depends
     db.commit()
     if merged_item:
         db.refresh(merged_item)
-        payload = _cart_payload(db, merged_item.cart)
-        payload["merged_item_id"] = merged_item.id
-        payload["item"] = _cart_item_payload(merged_item)
-        payload["status"] = "merged"
-        payload["message"] = "Merged with existing line."
-        return payload
+        result_payload = _cart_payload(db, merged_item.cart)
+        result_payload["merged_item_id"] = merged_item.id
+        result_payload["item"] = _cart_item_payload(merged_item)
+        result_payload["status"] = "merged"
+        result_payload["message"] = "Merged with existing line."
+        return result_payload
     db.refresh(item)
-    payload = _cart_payload(db, item.cart)
-    payload["item"] = _cart_item_payload(item)
-    return payload
+    result_payload = _cart_payload(db, item.cart)
+    result_payload["item"] = _cart_item_payload(item)
+    return result_payload
+
+
+@router.post("/pos/cart/items/{item_id}/replace")
+async def replace_pos_item(item_id: int, request: Request, db: Session = Depends(get_db)):
+    try:
+        payload = await request.json()
+    except Exception:
+        payload = {}
+    if not isinstance(payload, dict):
+        payload = {}
+    return await run_in_threadpool(_replace_pos_item_sync, item_id, payload, db)
 
 
 @router.post("/pos/cart/items/{item_id}/increase")

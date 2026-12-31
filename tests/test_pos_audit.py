@@ -1,10 +1,14 @@
 import uuid
 from decimal import Decimal
 import pytest
+from fastapi.testclient import TestClient
 from sqlalchemy import select, update
+from sqlalchemy.exc import IntegrityError
 from app.db import SessionLocal
-from app.models import PosCart, PosCartItem, ProductFamily, LabelVariant, Sale, TallyItem
-from app.services.sales_service import checkout_cart, CheckoutError
+from app.main import app, _is_pos_cart_mutation
+from app.models import PosCart, PosCartItem, ProductFamily, LabelVariant, Sale, SaleItem, TallyItem
+from app.services import sales_service
+from app.services.sales_service import checkout_cart, save_sale_edit_cart, CheckoutError
 from app.routes.pos import increase_pos_item, decrease_pos_item, pos_cart_version
 
 
@@ -174,3 +178,267 @@ def test_pos_cart_version_signature(db_session):
     # Cleaning up item
     db_session.delete(item)
     db_session.commit()
+
+
+def test_checkout_lock_committed_and_retry_and_rollback(db_session, monkeypatch):
+    cart = PosCart(status="active", cart_mode="normal")
+    db_session.add(cart)
+    db_session.commit()
+    db_session.refresh(cart)
+
+    item = PosCartItem(
+        cart_id=cart.id,
+        qty=1,
+        unit_price=Decimal("40.00"),
+        rate_snapshot=Decimal("40.00"),
+        item_name_snapshot="Retry Test Item",
+        source_type="tally_item",
+        tally_stock_item_name_snapshot="Retry Test Item",
+    )
+    db_session.add(item)
+    db_session.commit()
+
+    existing_bill = f"SB-TEST-{uuid.uuid4().hex[:8].upper()}"
+    collision_sale = Sale(
+        bill_number=existing_bill,
+        status="completed",
+        subtotal=Decimal("10.00"),
+        total=Decimal("10.00"),
+        payment_mode="cash",
+    )
+    db_session.add(collision_sale)
+    db_session.commit()
+
+    unique_bill = f"SB-TEST-{uuid.uuid4().hex[:8].upper()}"
+    attempts = {"count": 0}
+    observed_other_session_status = {}
+
+    def fake_next_bill_number(db, year=None):
+        attempts["count"] += 1
+        if attempts["count"] == 1:
+            # Verify another DB session already sees 'checking_out'
+            with SessionLocal() as other_db:
+                other_cart = other_db.get(PosCart, cart.id)
+                observed_other_session_status["first"] = other_cart.status if other_cart else None
+            return existing_bill
+        with SessionLocal() as other_db:
+            other_cart = other_db.get(PosCart, cart.id)
+            observed_other_session_status["retry"] = other_cart.status if other_cart else None
+        return unique_bill
+
+    monkeypatch.setattr(sales_service, "next_bill_number", fake_next_bill_number)
+    created_sale = None
+    try:
+        created_sale = checkout_cart(db_session, cart, payment_mode="cash")
+        assert created_sale.bill_number == unique_bill
+        assert attempts["count"] == 2
+        assert observed_other_session_status["first"] == "checking_out"
+        assert observed_other_session_status["retry"] == "checking_out"
+        db_session.refresh(cart)
+        assert cart.status == "checked_out"
+    finally:
+        if created_sale:
+            db_session.delete(created_sale)
+        db_session.delete(collision_sale)
+        db_session.delete(cart)
+        db_session.commit()
+
+
+def test_save_sale_edit_cart_rollback_restores_cart_status(db_session):
+    sale = Sale(
+        bill_number=f"SB-EDIT-{uuid.uuid4().hex[:8].upper()}",
+        status="completed",
+        subtotal=Decimal("25.00"),
+        total=Decimal("25.00"),
+        payment_mode="cash",
+    )
+    sale.items = [
+        SaleItem(
+            barcode="",
+            item_name="Edit Rollback Item",
+            tally_stock_item_name="Edit Rollback Item",
+            qty=1,
+            rate=Decimal("25.00"),
+            amount=Decimal("25.00"),
+        )
+    ]
+    db_session.add(sale)
+    db_session.commit()
+    db_session.refresh(sale)
+
+    cart = PosCart(status="active", cart_mode="sale_edit", source_sale_id=sale.id)
+    db_session.add(cart)
+    db_session.commit()
+    db_session.refresh(cart)
+
+    bad_item = PosCartItem(
+        cart_id=cart.id,
+        qty=1,
+        unit_price=Decimal("50.00"),
+        rate_snapshot=Decimal("50.00"),
+        mrp_snapshot=Decimal("40.00"),  # Invalid: MRP < Rate triggers CheckoutError
+        item_name_snapshot="Edit Rollback Item",
+        source_type="tally_item",
+        tally_stock_item_name_snapshot="Edit Rollback Item",
+    )
+    db_session.add(bad_item)
+    db_session.commit()
+
+    try:
+        with pytest.raises(CheckoutError) as exc_info:
+            save_sale_edit_cart(db_session, cart, payment_mode="cash")
+        assert "MRP cannot be lower than Rate" in str(exc_info.value)
+        db_session.refresh(cart)
+        assert cart.status == "active"
+
+        # Session must still be usable (no PendingRollbackError)
+        assert db_session.get(Sale, sale.id) is not None
+    finally:
+        db_session.delete(cart)
+        db_session.delete(sale)
+        db_session.commit()
+
+
+def test_pos_cart_mutation_lock_coverage():
+    assert _is_pos_cart_mutation("/pos", "GET") is True
+    assert _is_pos_cart_mutation("/pos/cart", "GET") is True
+    assert _is_pos_cart_mutation("/pos/cart/held", "GET") is True
+    assert _is_pos_cart_mutation("/pos/cart/version", "GET") is False
+    assert _is_pos_cart_mutation("/pos/scan", "POST") is True
+    assert _is_pos_cart_mutation("/pos/cart/items/1/update", "POST") is True
+    assert _is_pos_cart_mutation("/pos/checkout/json", "POST") is True
+    assert _is_pos_cart_mutation("/sales/12/delete", "POST") is True
+    assert _is_pos_cart_mutation("/sales/bulk-delete", "POST") is True
+    assert _is_pos_cart_mutation("/variants/12/delete", "POST") is True
+    assert _is_pos_cart_mutation("/variants/bulk-delete", "POST") is True
+
+
+def test_async_pos_routes_threadpool_roundtrip(db_session):
+    family = ProductFamily(family_name="Threadpool Test Family", category="General")
+    db_session.add(family)
+    db_session.commit()
+
+    barcode = f"TP_{uuid.uuid4().hex[:6].upper()}"
+    variant = LabelVariant(
+        family_id=family.id,
+        barcode=barcode,
+        item_display_name="Threadpool Variant",
+        selling_price=Decimal("30.00"),
+        mrp=Decimal("40.00"),
+        status="active",
+    )
+    db_session.add(variant)
+    db_session.commit()
+
+    cart = PosCart(status="active", cart_mode="normal")
+    db_session.add(cart)
+    db_session.commit()
+    db_session.refresh(cart)
+
+    client = TestClient(app)
+    sale_id = None
+    try:
+        r_scan = client.post("/pos/scan", json={"barcode": barcode})
+        assert r_scan.status_code == 200
+        item_id = r_scan.json()["item"]["id"]
+
+        r_lookup = client.post("/pos/lookup-barcodes", json={"candidates": [barcode]})
+        assert r_lookup.status_code == 200
+        assert len(r_lookup.json()["matches"]) == 1
+
+        r_upd = client.post(f"/pos/cart/items/{item_id}/update", json={"qty": 2})
+        assert r_upd.status_code == 200
+        assert r_upd.json()["total"] == "60.00"
+
+        r_chk = client.post("/pos/checkout/json", json={"payment_mode": "cash"})
+        assert r_chk.status_code == 200
+        chk_data = r_chk.json()
+        sale_id = chk_data["sale_id"]
+        assert chk_data["cart"]["version"] == "empty"
+        assert chk_data["cart"]["items"] == []
+        assert any(s["id"] == sale_id for s in chk_data["recent_sales"])
+    finally:
+        if sale_id:
+            sale = db_session.get(Sale, sale_id)
+            if sale:
+                db_session.delete(sale)
+        cart_obj = db_session.get(PosCart, cart.id)
+        if cart_obj:
+            db_session.delete(cart_obj)
+        db_session.delete(variant)
+        db_session.delete(family)
+        db_session.commit()
+
+
+def test_cart_payload_version_matches_version_endpoint(db_session):
+    family = ProductFamily(family_name="Version Sync Family", category="General")
+    db_session.add(family)
+    db_session.commit()
+
+    barcode = f"VS_{uuid.uuid4().hex[:6].upper()}"
+    variant = LabelVariant(
+        family_id=family.id,
+        barcode=barcode,
+        item_display_name="Version Sync Variant",
+        selling_price=Decimal("45.00"),
+        mrp=Decimal("50.00"),
+        status="active",
+    )
+    db_session.add(variant)
+    db_session.commit()
+
+    cart = PosCart(status="active", cart_mode="normal")
+    db_session.add(cart)
+    db_session.commit()
+    db_session.refresh(cart)
+
+    client = TestClient(app)
+    try:
+        r_scan = client.post("/pos/scan", json={"barcode": barcode})
+        assert r_scan.status_code == 200
+        scan_cart = r_scan.json()["cart"]
+        r_ver = client.get("/pos/cart/version")
+        assert r_ver.status_code == 200
+        assert scan_cart["version"] == r_ver.json()["version"]
+
+        item_id = r_scan.json()["item"]["id"]
+        r_upd = client.post(f"/pos/cart/items/{item_id}/update", json={"qty": 3})
+        assert r_upd.status_code == 200
+        r_ver2 = client.get("/pos/cart/version")
+        assert r_upd.json()["version"] == r_ver2.json()["version"]
+        assert r_upd.json()["version"] != scan_cart["version"]
+    finally:
+        cart_obj = db_session.get(PosCart, cart.id)
+        if cart_obj:
+            db_session.delete(cart_obj)
+        db_session.delete(variant)
+        db_session.delete(family)
+        db_session.commit()
+
+
+def test_discard_purges_cart_and_items(db_session):
+    cart = PosCart(status="held", cart_mode="normal")
+    db_session.add(cart)
+    db_session.commit()
+    db_session.refresh(cart)
+
+    item = PosCartItem(
+        cart_id=cart.id,
+        qty=1,
+        unit_price=Decimal("15.00"),
+        rate_snapshot=Decimal("15.00"),
+        item_name_snapshot="Purge Test Item",
+        source_type="tally_item",
+        tally_stock_item_name_snapshot="Purge Test Item",
+    )
+    db_session.add(item)
+    db_session.commit()
+    item_id = item.id
+    cart_id = cart.id
+
+    client = TestClient(app)
+    resp = client.post(f"/pos/cart/held/{cart_id}/discard")
+    assert resp.status_code == 200
+    db_session.expire_all()
+    assert db_session.get(PosCart, cart_id) is None
+    assert db_session.get(PosCartItem, item_id) is None

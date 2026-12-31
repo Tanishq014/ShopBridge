@@ -4,6 +4,7 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Form
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import HTMLResponse, RedirectResponse, Response
 from fastapi.templating import Jinja2Templates
 from io import BytesIO
@@ -126,13 +127,7 @@ def delete_sale(sale_id: int, request: Request, db: Session = Depends(get_db)):
     return RedirectResponse(url, status_code=303)
 
 
-@router.post("/sales/bulk-delete")
-async def bulk_delete_sales(request: Request, db: Session = Depends(get_db)):
-    form = await request.form()
-    sale_ids = _parse_int_ids(form.getlist("sale_ids"))
-    if not sale_ids:
-        return RedirectResponse("/sales", status_code=303)
-
+def _bulk_delete_sales_sync(sale_ids: list[int], db: Session) -> tuple[int, int]:
     deleted = 0
     skipped = 0
     for sale_id in sale_ids:
@@ -153,6 +148,17 @@ async def bulk_delete_sales(request: Request, db: Session = Depends(get_db)):
         deleted += 1
 
     db.commit()
+    return deleted, skipped
+
+
+@router.post("/sales/bulk-delete")
+async def bulk_delete_sales(request: Request, db: Session = Depends(get_db)):
+    form = await request.form()
+    sale_ids = _parse_int_ids(form.getlist("sale_ids"))
+    if not sale_ids:
+        return RedirectResponse("/sales", status_code=303)
+
+    deleted, skipped = await run_in_threadpool(_bulk_delete_sales_sync, sale_ids, db)
 
     url = str(request.url_for("list_sales")) + f"?deleted={deleted}"
     if skipped:
