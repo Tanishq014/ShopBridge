@@ -1853,7 +1853,7 @@ tbody tr:last-child td {
   flex-direction: column;
   flex: 1;
   min-height: 120px;
-  gap: 6px;
+  gap: 3px;
   max-height: none;
   overflow-y: auto;
   position: relative;
@@ -1870,14 +1870,14 @@ tbody tr:last-child td {
 .pos-held-row {
   background: #ffffff;
   border: 1px solid #d6deec;
-  border-radius: 6px;
+  border-radius: 5px;
   color: var(--text);
   cursor: pointer;
   display: grid;
-  gap: 2px;
-  padding: 7px 8px;
+  gap: 1px;
+  padding: 4px 8px;
   text-align: left;
-  min-height: 54px;
+  min-height: 0;
 }
 
 .pos-held-row strong {
@@ -2066,6 +2066,7 @@ tbody tr:last-child td {
 
   body.receipt-body {
     background: #ffffff;
+    zoom: 1 !important;
   }
 
   .receipt-page {
@@ -2862,6 +2863,30 @@ tbody tr:last-child td {
 
 .pos-billing-row.warn td {
   background: #fff8e8;
+}
+
+.pos-billing-row.high-discount td {
+  background: #fee2e2;
+  color: #991b1b;
+}
+
+.pos-billing-row.high-discount:hover td {
+  background: #fecaca;
+}
+
+.pos-billing-row.high-discount.selected td {
+  background: #fca5a5;
+  box-shadow: inset 0 1px 0 #ef4444, inset 0 -1px 0 #ef4444;
+}
+
+.pos-billing-row.high-discount.selected td:first-child {
+  box-shadow: inset 4px 0 0 #dc2626, inset 0 1px 0 #ef4444, inset 0 -1px 0 #ef4444;
+}
+
+.pos-billing-row.high-discount .pos-line-input,
+.pos-billing-row.high-discount .pos-amount-cell {
+  color: #991b1b;
+  font-weight: 700;
 }
 
 @keyframes fadeHighlight {

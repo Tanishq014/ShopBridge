@@ -401,23 +401,28 @@
     }
 
     function openReceiptFallback(saleId) {
-      const popup = window.open(`/sales/${saleId}/receipt?auto_print=1`, "_blank");
-      if (popup && !popup.closed) {
-        return;
-      }
-      // Browser popup blocker blocked async window.open; print silently via hidden same-origin iframe
+      // Print silently via hidden same-origin iframe so Chrome --kiosk-printing never flashes a fullscreen popup
       const existingFrame = document.getElementById("posPrintFallbackFrame");
       if (existingFrame) existingFrame.remove();
       const iframe = document.createElement("iframe");
       iframe.id = "posPrintFallbackFrame";
-      iframe.style.cssText = "position:fixed;right:0;bottom:0;width:0;height:0;border:0;visibility:hidden;";
-      iframe.src = `/sales/${saleId}/receipt?hide_buttons=1`;
+      iframe.setAttribute("aria-hidden", "true");
+      iframe.tabIndex = -1;
+      iframe.style.cssText = "position:fixed;left:-9999px;top:0;width:320px;height:600px;border:0;opacity:0;pointer-events:none;";
+      iframe.src = `/sales/${saleId}/receipt?silent_frame=1`;
+      let cleanedUp = false;
+      const cleanup = () => {
+        if (cleanedUp) return;
+        cleanedUp = true;
+        if (iframe.parentNode) iframe.remove();
+      };
       iframe.addEventListener("load", () => {
         const prevActive = document.activeElement;
         try {
+          iframe.contentWindow?.addEventListener?.("afterprint", cleanup, { once: true });
           iframe.contentWindow?.print();
         } catch (err) {
-          console.error("[Fallback Print] Failed:", err);
+          console.error("[Silent Print] Failed:", err);
         }
         if (document.activeElement === iframe || !document.activeElement || document.activeElement === document.body) {
           if (prevActive && prevActive !== iframe && typeof prevActive.focus === "function" && document.contains(prevActive)) {
@@ -426,7 +431,7 @@
             focusItemInput(false);
           }
         }
-        window.setTimeout(() => iframe.remove(), 30000);
+        window.setTimeout(cleanup, 60000);
       }, { once: true });
       document.body.appendChild(iframe);
     }
@@ -1297,10 +1302,10 @@
 
       const renderHeader = (text) => {
         const header = document.createElement("div");
-        header.style.fontSize = "12px";
+        header.style.fontSize = "10px";
         header.style.fontWeight = "800";
         header.style.color = "var(--muted)";
-        header.style.margin = "12px 4px 6px 4px";
+        header.style.margin = "5px 2px 2px 2px";
         header.style.textTransform = "uppercase";
         header.textContent = text;
         heldBillList.appendChild(header);
@@ -1322,18 +1327,19 @@
         row.className = `pos-held-row${isSelected ? " selected" : ""}`;
         row.dataset.navIndex = index;
 
-        // Grid layout
+        // Compact 2-line grid layout
         row.style.display = "flex";
         row.style.alignItems = "center";
         row.style.justifyContent = "space-between";
-        row.style.padding = "10px 12px";
-        row.style.gap = "12px";
+        row.style.padding = "4px 8px";
+        row.style.gap = "8px";
         row.style.textAlign = "left";
+        row.style.minHeight = "0";
 
         const left = document.createElement("div");
         left.style.display = "flex";
         left.style.alignItems = "center";
-        left.style.gap = "16px";
+        left.style.gap = "10px";
         left.style.flex = "1";
         left.style.minWidth = "0";
 
@@ -1342,15 +1348,16 @@
         col1.style.display = "flex";
         col1.style.flexDirection = "column";
         col1.style.alignItems = "flex-start";
-        col1.style.gap = "4px";
-        col1.style.minWidth = "70px";
+        col1.style.gap = "1px";
+        col1.style.lineHeight = "1.15";
+        col1.style.minWidth = "64px";
 
         const badge = document.createElement("span");
         badge.className = `badge ${item.type === "held" || item.type === "open" ? "ok" : "muted"}`;
         badge.textContent = item.type === "open" ? "Open" : item.type === "held" ? "Held" : "Prev";
         badge.style.flexShrink = "0";
-        badge.style.padding = "2px 6px";
-        badge.style.fontSize = "10px";
+        badge.style.padding = "1px 5px";
+        badge.style.fontSize = "9px";
 
         const isEdit = item.type === "held" && item.cart_mode === "sale_edit";
         let labelText;
@@ -1367,7 +1374,7 @@
 
         const label = document.createElement("span");
         label.style.fontWeight = "700";
-        label.style.fontSize = "13px";
+        label.style.fontSize = "12px";
         label.style.color = "var(--text)";
         label.style.whiteSpace = "nowrap";
         label.style.overflow = "hidden";
@@ -1383,20 +1390,21 @@
         col2.style.display = "flex";
         col2.style.flexDirection = "column";
         col2.style.alignItems = "flex-start";
-        col2.style.gap = "4px";
+        col2.style.gap = "1px";
+        col2.style.lineHeight = "1.15";
 
         const lines = item.item_count ?? item.lines ?? 0;
         const qty = item.total_qty ?? item.count ?? 0;
 
         const itemsTop = document.createElement("span");
-        itemsTop.style.fontSize = "12px";
+        itemsTop.style.fontSize = "11px";
         itemsTop.style.fontWeight = "600";
         itemsTop.style.color = "var(--text)";
         itemsTop.style.whiteSpace = "nowrap";
         itemsTop.textContent = isEdit ? `Edit (Items ${lines})` : `Items ${lines}`;
 
         const qtyBottom = document.createElement("span");
-        qtyBottom.style.fontSize = "11px";
+        qtyBottom.style.fontSize = "10px";
         qtyBottom.style.color = "var(--muted)";
         qtyBottom.style.whiteSpace = "nowrap";
         qtyBottom.textContent = `Qty ${qty}`;
@@ -1409,7 +1417,8 @@
         col3.style.display = "flex";
         col3.style.flexDirection = "column";
         col3.style.alignItems = "flex-start";
-        col3.style.gap = "4px";
+        col3.style.gap = "1px";
+        col3.style.lineHeight = "1.15";
 
         const d = new Date(item.updated_at || item.created_at);
         const isToday = !isNaN(d) && d.toDateString() === new Date().toDateString();
@@ -1417,14 +1426,14 @@
         const timeStr = !isNaN(d) ? d.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit', hour12: true }) : "";
 
         const dateTop = document.createElement("span");
-        dateTop.style.fontSize = "12px";
+        dateTop.style.fontSize = "11px";
         dateTop.style.fontWeight = "600";
         dateTop.style.color = "var(--text)";
         dateTop.style.whiteSpace = "nowrap";
         dateTop.textContent = dateStr;
 
         const timeBottom = document.createElement("span");
-        timeBottom.style.fontSize = "11px";
+        timeBottom.style.fontSize = "10px";
         timeBottom.style.color = "var(--muted)";
         timeBottom.style.whiteSpace = "nowrap";
         timeBottom.textContent = timeStr;
@@ -2143,6 +2152,21 @@
       }
     }
 
+    function isHighDiscountLine(mrpVal, rateVal, missingPrice = false) {
+      if (missingPrice) return false;
+      const rateRaw = String(rateVal ?? "").trim();
+      if (!rateRaw) return false;
+      const mrp = Number.parseFloat(mrpVal);
+      const rate = Number.parseFloat(rateRaw);
+      if (!Number.isFinite(mrp) || mrp <= 0 || !Number.isFinite(rate)) return false;
+      return (mrp - rate) > (mrp * 0.5 + 1e-9);
+    }
+
+    function updateRowDiscountVisual(row, mrpVal, rateVal, missingPrice = false) {
+      if (!row) return;
+      row.classList.toggle("high-discount", isHighDiscountLine(mrpVal, rateVal, missingPrice));
+    }
+
     function renderCart(cart) {
       const incomingCart = cart || {items: [], count: 0, total: "0.00"};
       const items = incomingCart.items || [];
@@ -2225,7 +2249,8 @@
         const rowFragment = document.createDocumentFragment();
       items.forEach((item, index) => {
           const row = existingRows[index];
-          row.className = `pos-billing-row${index === state.selectedIndex ? " selected" : ""}${item.missing_price ? " warn" : ""}${String(item.id) === String(state.highlightItemId) ? " just-added" : ""}`;
+          const highDiscount = isHighDiscountLine(item.mrp, item.selling_price, item.missing_price);
+          row.className = `pos-billing-row${index === state.selectedIndex ? " selected" : ""}${item.missing_price ? " warn" : ""}${highDiscount ? " high-discount" : ""}${String(item.id) === String(state.highlightItemId) ? " just-added" : ""}`;
           row.dataset.cartRowIndex = index;
           const noCell = row.querySelector(".pos-line-no");
           if (noCell) noCell.textContent = index + 1;
@@ -2332,7 +2357,8 @@
       const rowFragment = document.createDocumentFragment();
       items.forEach((item, index) => {
         const row = document.createElement("tr");
-        row.className = `pos-billing-row${index === state.selectedIndex ? " selected" : ""}${item.missing_price ? " warn" : ""}${String(item.id) === String(state.highlightItemId) ? " just-added" : ""}`;
+        const highDiscount = isHighDiscountLine(item.mrp, item.selling_price, item.missing_price);
+        row.className = `pos-billing-row${index === state.selectedIndex ? " selected" : ""}${item.missing_price ? " warn" : ""}${highDiscount ? " high-discount" : ""}${String(item.id) === String(state.highlightItemId) ? " just-added" : ""}`;
         row.dataset.itemId = item.id;
         row.dataset.cartRowIndex = index;
 
@@ -3186,6 +3212,11 @@
       state.selectedIndex = rowIndex;
       if (input.dataset.cartField === "item") {
         startItemEditSearch(input, rowIndex);
+      } else if (input.dataset.cartField === "mrp" || input.dataset.cartField === "rate") {
+        const row = input.closest(".pos-billing-row");
+        const mrpEl = row ? row.querySelector("[data-cart-field='mrp']") : null;
+        const rateEl = row ? row.querySelector("[data-cart-field='rate']") : null;
+        updateRowDiscountVisual(row, mrpEl ? mrpEl.value : "", rateEl ? rateEl.value : "", false);
       }
     });
 
@@ -3310,6 +3341,8 @@
           const rateInput = inputForCartField(rowIndex, "rate");
           if (rateInput) {
             rateInput.value = newRate.toFixed(2);
+            const row = rateInput.closest(".pos-billing-row");
+            updateRowDiscountVisual(row, currentMrp, rateInput.value, false);
           }
           
           state.focusTransition = true;

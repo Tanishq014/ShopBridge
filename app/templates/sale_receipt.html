@@ -43,16 +43,17 @@
 </head>
 
 {% set capture_mode = request.query_params.get("hide_buttons") == "1" %}
-<body class="receipt-body" {% if capture_mode %}style="background: #ffffff; zoom: 3.0;"{% endif %}>
-  <main class="receipt-page" {% if capture_mode %}style="padding: 0; display: block;"{% endif %}>
-    {% if not capture_mode %}
+{% set silent_frame = request.query_params.get("silent_frame") == "1" %}
+<body class="receipt-body" {% if capture_mode %}style="background: #ffffff; zoom: 3.0;"{% elif silent_frame %}style="background: #ffffff;"{% endif %}>
+  <main class="receipt-page" {% if capture_mode or silent_frame %}style="padding: 0; display: block;"{% endif %}>
+    {% if not capture_mode and not silent_frame %}
     <div class="receipt-actions no-print">
       <button class="button primary" type="button" onclick="tryDirectPrint()">Print</button>
       <a class="button" href="/sales/{{ sale.id }}">Back</a>
     </div>
     {% endif %}
 
-    <section class="receipt" {% if capture_mode %}style="border: none; box-shadow: none;"{% endif %}>
+    <section class="receipt" {% if capture_mode or silent_frame %}style="border: none; box-shadow: none;"{% endif %}>
       <header class="receipt-header" style="margin-bottom: 6px;">
         <h1 style="font-size: 16px; margin-bottom: 2px;">POS Receipt</h1>
         <div style="border-top: 1px dashed #000; margin: 4px 0;"></div>

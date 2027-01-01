@@ -762,6 +762,9 @@ def test_decrease_negative_return_qty_and_card_checkout_and_pos_save_print_guard
         pos_html = client.get("/pos").text
         for marker in (
             "openReceiptFallback",
+            "silent_frame=1",
+            "isHighDiscountLine",
+            "high-discount",
             "clearBillMetaDrafts",
             "allowDuringBillNav",
             "optimisticReverseIds",
@@ -772,6 +775,11 @@ def test_decrease_negative_return_qty_and_card_checkout_and_pos_save_print_guard
             'if (item.type === "open") return 2;',
         ):
             assert marker in pos_html
+
+        assert "F3" in client.get("/sales").text
+        receipt_html = client.get(f"/sales/{created_sale_id}/receipt?silent_frame=1").text
+        assert "zoom: 3.0" not in receipt_html
+        assert 'class="receipt-actions' not in receipt_html
 
         receiving_js = (Path(__file__).resolve().parents[1] / "app" / "static" / "receiving.js").read_text(encoding="utf-8")
         assert "window.itemsJson" in receiving_js

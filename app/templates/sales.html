@@ -508,20 +508,30 @@
         return;
       }
 
-      if (isInput) return;
-
-      if (e.key === "F2") {
+      if (e.key === "F2" && !e.ctrlKey && !e.metaKey && !e.shiftKey) {
+        const addTallyModal = document.getElementById("addTallyItemModal");
+        if (addTallyModal && addTallyModal.open) {
+          return;
+        }
         e.preventDefault();
         e.stopImmediatePropagation();
         if (e.altKey) {
-          rangeModal.showModal();
-          document.getElementById("rangeDateFrom").focus();
+          if (singleModal.open) singleModal.close();
+          if (!rangeModal.open) rangeModal.showModal();
+          const fromEl = document.getElementById("rangeDateFrom");
+          fromEl.focus();
+          fromEl.select();
         } else {
-          singleModal.showModal();
-          document.getElementById("singleDateInput").focus();
+          if (rangeModal.open) rangeModal.close();
+          if (!singleModal.open) singleModal.showModal();
+          const dateEl = document.getElementById("singleDateInput");
+          dateEl.focus();
+          dateEl.select();
         }
         return;
       }
+
+      if (isInput) return;
 
       if (e.key === "ArrowDown" || e.key === "ArrowUp") {
         e.preventDefault();

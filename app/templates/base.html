@@ -147,7 +147,7 @@
         setMenuVisible(false);
       });
 
-      // Global navigation & Ctrl+F search focus shortcuts
+      // Global navigation & Ctrl+F search focus shortcuts (registered independently of menuToggle)
       document.addEventListener("keydown", event => {
         if ((event.ctrlKey || event.metaKey) && !event.altKey && (event.key || "").toLowerCase() === "f") {
           const openModal = Array.from(document.querySelectorAll("dialog")).some(d => d.open);
@@ -182,23 +182,30 @@
             return;
           }
         }
+        if (event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) {
+          return;
+        }
         if (event.key === "F1") {
           event.preventDefault();
+          event.stopPropagation();
           window.location.href = "/new-stock";
         } else if (event.key === "F2") {
           if (window.location.pathname.startsWith("/sales")) {
             return;
           }
           event.preventDefault();
+          event.stopPropagation();
           window.location.href = "/pos";
         } else if (event.key === "F3") {
           event.preventDefault();
+          event.stopPropagation();
           window.location.href = "/sales";
         } else if (event.key === "F4") {
           event.preventDefault();
+          event.stopPropagation();
           window.location.href = "/variants";
         }
-      });
+      }, true);
     })();
   </script>
 </body>

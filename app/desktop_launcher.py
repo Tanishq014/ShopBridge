@@ -181,6 +181,143 @@ def resolve_browser_executable() -> Path | None:
     return None
 
 
+def resolve_chrome_executable() -> Path | None:
+    candidates = [
+        Path(r"C:\Program Files\Google\Chrome\Application\chrome.exe"),
+        Path(r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe"),
+    ]
+    for candidate in candidates:
+        if candidate.exists():
+            return candidate
+    return resolve_browser_executable()
+
+
+def resolve_chrome_profile_directory() -> str | None:
+    local_app_data = os.environ.get("LOCALAPPDATA")
+    if not local_app_data:
+        return None
+    user_data = Path(local_app_data) / "Google" / "Chrome" / "User Data"
+    if (user_data / "Profile 1").is_dir():
+        return "Profile 1"
+    if (user_data / "Default").is_dir():
+        return "Default"
+    return None
+
+
+def _find_desktop_item(*names: str) -> Path | None:
+    desktop_dirs = [Path.home() / "Desktop", Path.home() / "OneDrive" / "Desktop"]
+    wanted = [name.lower() for name in names]
+    for d in desktop_dirs:
+        if not d.is_dir():
+            continue
+        with suppress(OSError):
+            entries = {p.name.lower(): p for p in d.iterdir()}
+            for name in wanted:
+                if name in entries:
+                    return entries[name]
+    return None
+
+
+def _is_process_running_windows(image_name: str) -> bool:
+    if sys.platform != "win32":
+        return False
+    try:
+        proc = subprocess.run(
+            ["tasklist", "/FI", f"IMAGENAME eq {image_name}", "/FO", "CSV", "/NH"],
+            capture_output=True,
+            text=True,
+            timeout=4,
+            creationflags=CREATE_NO_WINDOW,
+        )
+        return image_name.lower() in (proc.stdout or "").lower()
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def _is_window_title_open_windows(title_substring: str) -> bool:
+    if sys.platform != "win32":
+        return False
+    user32 = ctypes.windll.user32
+    found = False
+    target = title_substring.lower()
+    wnd_enum_proc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+    def _callback(hwnd, lparam):
+        nonlocal found
+        if not user32.IsWindowVisible(hwnd):
+            return True
+        length = user32.GetWindowTextLengthW(hwnd)
+        if length <= 0:
+            return True
+        buf = ctypes.create_unicode_buffer(length + 1)
+        user32.GetWindowTextW(hwnd, buf, length + 1)
+        if target in buf.value.lower():
+            found = True
+            return False
+        return True
+
+    user32.EnumWindows(wnd_enum_proc(_callback), 0)
+    return found
+
+
+def _has_regular_chrome_window() -> bool:
+    if sys.platform != "win32":
+        return False
+    for _hwnd, title in _enum_chrome_windows_windows():
+        if "google chrome" in title.lower():
+            return True
+    return False
+
+
+def _open_shell_item_windows(path: Path) -> None:
+    if sys.platform == "win32":
+        os.startfile(str(path))
+
+
+def launch_companion_apps(
+    *,
+    port: int = DEFAULT_PORT,
+    startup: bool = False,
+) -> dict[str, bool]:
+    """Open Dad's regular Chrome tabs plus desktop Staff Excel and Tally.ERP 9 if not already open."""
+    launched = {"chrome_tabs": False, "staff_excel": False, "tally": False}
+
+    # 1. Chrome tabs: ShipAgent, ShopBridge POS, WhatsApp Web (regular Chrome profile)
+    chrome_exe = resolve_chrome_executable()
+    if chrome_exe is not None and (startup or not _has_regular_chrome_window()):
+        if not _is_window_title_open_windows("shipagent"):
+            urls = [
+                os.environ.get("SHOPBRIDGE_STARTUP_URL_1", "https://app.shipagent.in/shipments"),
+                f"http://127.0.0.1:{port}/pos",
+                os.environ.get("SHOPBRIDGE_STARTUP_URL_3", "https://web.whatsapp.com/"),
+            ]
+            chrome_args = [str(chrome_exe)]
+            profile_dir = resolve_chrome_profile_directory()
+            if profile_dir:
+                chrome_args.append(f"--profile-directory={profile_dir}")
+            chrome_args.append("--new-window")
+            chrome_args.extend(urls)
+            with suppress(OSError):
+                subprocess.Popen(chrome_args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                launched["chrome_tabs"] = True
+
+    # 2. Desktop staff.xlsx
+    staff_path = _find_desktop_item("staff.xlsx", "staff.xls", "staff.xlsm")
+    if staff_path is not None and not _is_window_title_open_windows("staff"):
+        with suppress(OSError):
+            _open_shell_item_windows(staff_path)
+            launched["staff_excel"] = True
+
+    # 3. Desktop Tally.ERP 9
+    tally_path = _find_desktop_item("Tally.ERP 9.lnk", "Tally.ERP9.lnk", "tally.exe")
+    if tally_path is not None and not _is_process_running_windows("tally.exe"):
+        with suppress(OSError):
+            _open_shell_item_windows(tally_path)
+            launched["tally"] = True
+
+    return launched
+
+
 def _enum_chrome_windows_windows(title_substring: str | None = None) -> list[tuple[int, str]]:
     if sys.platform != "win32":
         return []
@@ -401,6 +538,7 @@ def launch_shopbridge(
     startup: bool = False,
     restart: bool = False,
     no_pull: bool = False,
+    no_apps: bool = False,
     repo_dir: Path = PROJECT_ROOT,
 ) -> int:
     DATA_DIR.mkdir(parents=True, exist_ok=True)
@@ -454,6 +592,8 @@ def launch_shopbridge(
             maximized=(maximized and not minimized),
             startup=startup,
         )
+        if not restart and not no_apps:
+            launch_companion_apps(port=port, startup=startup)
         return 0
     finally:
         launcher_lock.release()
@@ -468,6 +608,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--startup", action="store_true")
     parser.add_argument("--restart", action="store_true")
     parser.add_argument("--no-pull", action="store_true")
+    parser.add_argument("--no-apps", action="store_true")
     args = parser.parse_args(argv)
 
     if args.action == "serve":
@@ -479,6 +620,7 @@ def main(argv: list[str] | None = None) -> int:
         startup=args.startup,
         restart=args.restart,
         no_pull=args.no_pull,
+        no_apps=args.no_apps,
     )
 
 
