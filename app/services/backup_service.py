@@ -14,6 +14,7 @@ import socket
 import sqlite3
 import tempfile
 import threading
+import time
 from typing import Any
 from urllib.parse import quote, urlparse
 import xml.etree.ElementTree as ET
@@ -476,7 +477,7 @@ class R2BackupManager:
         with self._state_lock:
             self._dirty = True
             if self._dirty_since is None:
-                self._dirty_since = datetime.now(timezone.utc).timestamp()
+                self._dirty_since = time.monotonic()
         self._wake_event.set()
 
     def run_backup_now(
@@ -617,7 +618,7 @@ class R2BackupManager:
             wait_seconds = float(cfg.interval_minutes * 60)
             with self._state_lock:
                 if self._dirty and self._dirty_since is not None:
-                    elapsed = max(0.0, datetime.now(timezone.utc).timestamp() - self._dirty_since)
+                    elapsed = max(0.0, time.monotonic() - self._dirty_since)
                     remaining = max(0.5, float(cfg.debounce_seconds) - elapsed)
                     wait_seconds = min(wait_seconds, remaining)
 
@@ -631,7 +632,7 @@ class R2BackupManager:
                 dirty_since = self._dirty_since
 
             if dirty and dirty_since is not None:
-                elapsed = datetime.now(timezone.utc).timestamp() - dirty_since
+                elapsed = time.monotonic() - dirty_since
                 if elapsed < float(cfg.debounce_seconds):
                     continue
                 self._safe_run_backup(force=False)

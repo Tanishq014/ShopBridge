@@ -1,0 +1,441 @@
+from __future__ import annotations
+
+import argparse
+from contextlib import suppress
+import ctypes
+from ctypes import wintypes
+import json
+import os
+from pathlib import Path
+import socket
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+
+from app.config import DATA_DIR, PROJECT_ROOT
+from app.services.instance_lock import InterProcessLock
+
+DEFAULT_PORT = 8001
+CREATE_NO_WINDOW = 0x08000000
+DETACHED_PROCESS = 0x00000008
+SW_RESTORE = 9
+SW_MINIMIZE = 6
+SW_SHOWMINNOACTIVE = 7
+STARTF_USESHOWWINDOW = 0x00000001
+MAX_SERVER_LOG_BYTES = 2 * 1024 * 1024
+
+
+def _logs_dir() -> Path:
+    path = PROJECT_ROOT / "logs"
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def _rotate_log_if_needed(log_path: Path, max_bytes: int = MAX_SERVER_LOG_BYTES) -> None:
+    try:
+        if log_path.exists() and log_path.stat().st_size >= max_bytes:
+            backup = log_path.with_suffix(log_path.suffix + ".1")
+            if backup.exists():
+                backup.unlink()
+            log_path.replace(backup)
+    except OSError:
+        pass
+
+
+def is_tcp_port_open(port: int, host: str = "127.0.0.1", timeout: float = 0.25) -> bool:
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def is_server_healthy(port: int, host: str = "127.0.0.1", timeout: float = 0.75) -> bool:
+    url = f"http://{host}:{port}/health"
+    try:
+        with urllib.request.urlopen(url, timeout=timeout) as resp:
+            if resp.status != 200:
+                return False
+            data = json.loads(resp.read().decode("utf-8"))
+            return bool(data.get("ok"))
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError):
+        return False
+
+
+def wait_for_server_ready(port: int, timeout_seconds: float = 20.0) -> bool:
+    deadline = time.monotonic() + max(1.0, timeout_seconds)
+    while time.monotonic() < deadline:
+        if is_server_healthy(port, timeout=0.6):
+            return True
+        time.sleep(0.15)
+    return False
+
+
+def _find_listening_pids_windows(port: int) -> list[int]:
+    if sys.platform != "win32":
+        return []
+    try:
+        proc = subprocess.run(
+            ["netstat", "-ano", "-p", "tcp"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            creationflags=CREATE_NO_WINDOW,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return []
+    pids: list[int] = []
+    target_suffix = f":{port}"
+    for line in proc.stdout.splitlines():
+        parts = line.split()
+        if len(parts) >= 5 and parts[0].upper() == "TCP":
+            local_addr, state, pid_str = parts[1], parts[3].upper(), parts[4]
+            if local_addr.endswith(target_suffix) and state == "LISTENING":
+                with suppress(ValueError):
+                    pid = int(pid_str)
+                    if pid > 0 and pid != os.getpid() and pid not in pids:
+                        pids.append(pid)
+    return pids
+
+
+def _stop_listening_pids(port: int) -> None:
+    for pid in _find_listening_pids_windows(port):
+        with suppress(OSError, subprocess.SubprocessError):
+            subprocess.run(
+                ["taskkill", "/PID", str(pid), "/T", "/F"],
+                capture_output=True,
+                timeout=5,
+                creationflags=CREATE_NO_WINDOW,
+            )
+
+
+def _clear_stale_git_index_lock(repo_dir: Path, max_age_seconds: float = 60.0) -> bool:
+    lock_file = repo_dir / ".git" / "index.lock"
+    if not lock_file.exists():
+        return False
+    try:
+        age = time.time() - lock_file.stat().st_mtime
+        if age < max_age_seconds:
+            return False
+        if sys.platform == "win32":
+            proc = subprocess.run(
+                ["tasklist", "/FI", "IMAGENAME eq git.exe"],
+                capture_output=True,
+                text=True,
+                timeout=4,
+                creationflags=CREATE_NO_WINDOW,
+            )
+            if "git.exe" in proc.stdout.lower():
+                return False
+        lock_file.unlink()
+        return True
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def try_fast_git_pull(repo_dir: Path = PROJECT_ROOT, timeout_seconds: float = 6.0) -> None:
+    """Pull fast-forward updates without ever blocking startup when offline."""
+    if not (repo_dir / ".git").exists():
+        return
+    _clear_stale_git_index_lock(repo_dir)
+    flags = CREATE_NO_WINDOW if sys.platform == "win32" else 0
+    env = dict(os.environ)
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    with suppress(OSError, subprocess.SubprocessError):
+        subprocess.run(
+            ["git", "pull", "--ff-only"],
+            cwd=str(repo_dir),
+            env=env,
+            capture_output=True,
+            timeout=timeout_seconds,
+            creationflags=flags,
+        )
+
+
+def resolve_pythonw_executable(repo_dir: Path = PROJECT_ROOT) -> Path:
+    venv_scripts = repo_dir / ".venv" / "Scripts"
+    for candidate in (venv_scripts / "pythonw.exe", venv_scripts / "python.exe"):
+        if candidate.exists():
+            return candidate
+    current = Path(sys.executable)
+    if sys.platform == "win32" and current.name.lower() == "python.exe":
+        sibling = current.with_name("pythonw.exe")
+        if sibling.exists():
+            return sibling
+    return current
+
+
+def resolve_browser_executable() -> Path | None:
+    candidates = [
+        Path(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"),
+        Path(r"C:\Program Files\Microsoft\Edge\Application\msedge.exe"),
+        Path(r"C:\Program Files\Google\Chrome\Application\chrome.exe"),
+        Path(r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe"),
+    ]
+    for candidate in candidates:
+        if candidate.exists():
+            return candidate
+    return None
+
+
+def _enum_chrome_windows_windows(title_substring: str | None = None) -> list[tuple[int, str]]:
+    if sys.platform != "win32":
+        return []
+    user32 = ctypes.windll.user32
+    results: list[tuple[int, str]] = []
+    wnd_enum_proc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+    def _callback(hwnd, lparam):
+        if not user32.IsWindowVisible(hwnd):
+            return True
+        cls_buf = ctypes.create_unicode_buffer(128)
+        user32.GetClassNameW(hwnd, cls_buf, 128)
+        if cls_buf.value != "Chrome_WidgetWin_1":
+            return True
+        length = user32.GetWindowTextLengthW(hwnd)
+        title = ""
+        if length > 0:
+            title_buf = ctypes.create_unicode_buffer(length + 1)
+            user32.GetWindowTextW(hwnd, title_buf, length + 1)
+            title = title_buf.value
+        if title_substring is None or title_substring.lower() in title.lower():
+            results.append((int(hwnd), title))
+        return True
+
+    user32.EnumWindows(wnd_enum_proc(_callback), 0)
+    return results
+
+
+def _find_shopbridge_window_hwnds() -> list[int]:
+    if sys.platform != "win32":
+        return []
+    matches: list[int] = []
+    for hwnd, title in _enum_chrome_windows_windows():
+        lowered = title.lower()
+        if "shopbridge" in lowered or "127.0.0.1:8001" in lowered or lowered.startswith("pos "):
+            matches.append(hwnd)
+    return matches
+
+
+def _minimize_window_reliably(hwnd: int) -> None:
+    if sys.platform != "win32":
+        return
+    user32 = ctypes.windll.user32
+    if not user32.IsIconic(hwnd):
+        user32.ShowWindowAsync(hwnd, SW_SHOWMINNOACTIVE)
+        user32.ShowWindowAsync(hwnd, SW_MINIMIZE)
+
+
+def _restore_window_reliably(hwnd: int) -> None:
+    if sys.platform != "win32":
+        return
+    user32 = ctypes.windll.user32
+    if user32.IsIconic(hwnd):
+        user32.ShowWindowAsync(hwnd, SW_RESTORE)
+    user32.SetForegroundWindow(hwnd)
+
+
+def launch_browser(
+    app_url: str,
+    *,
+    repo_dir: Path = PROJECT_ROOT,
+    minimized: bool = False,
+    startup: bool = False,
+) -> bool:
+    existing = _find_shopbridge_window_hwnds()
+    if existing:
+        if minimized:
+            for hwnd in existing:
+                _minimize_window_reliably(hwnd)
+        elif not startup:
+            _restore_window_reliably(existing[0])
+        return True
+
+    browser = resolve_browser_executable()
+    if browser is None:
+        return False
+
+    user_data_dir = repo_dir / "chrome-data"
+    args = [
+        str(browser),
+        f"--app={app_url}",
+        "--kiosk-printing",
+        f"--user-data-dir={user_data_dir}",
+        "--no-first-run",
+    ]
+    if minimized:
+        args.append("--start-minimized")
+
+    before_hwnds = {hwnd for hwnd, _ in _enum_chrome_windows_windows()}
+
+    kwargs: dict = {}
+    if sys.platform == "win32":
+        si = subprocess.STARTUPINFO()
+        if minimized:
+            si.dwFlags |= STARTF_USESHOWWINDOW
+            si.wShowWindow = SW_SHOWMINNOACTIVE
+        kwargs["startupinfo"] = si
+
+    subprocess.Popen(args, **kwargs)
+
+    if sys.platform == "win32" and minimized:
+        deadline = time.monotonic() + 6.0
+        target_hwnds: set[int] = set()
+        while time.monotonic() < deadline:
+            current = {hwnd: title for hwnd, title in _enum_chrome_windows_windows()}
+            new_hwnds = set(current.keys()) - before_hwnds
+            for hwnd in new_hwnds:
+                title_lower = current[hwnd].lower()
+                if (
+                    not title_lower
+                    or "shopbridge" in title_lower
+                    or "127.0.0.1" in title_lower
+                    or "pos" in title_lower
+                ):
+                    target_hwnds.add(hwnd)
+                    _minimize_window_reliably(hwnd)
+            for hwnd in _find_shopbridge_window_hwnds():
+                target_hwnds.add(hwnd)
+                _minimize_window_reliably(hwnd)
+            if target_hwnds:
+                # Hold minimized across Chrome's delayed Preferences placement restore.
+                hold_until = time.monotonic() + 1.5
+                while time.monotonic() < hold_until:
+                    for hwnd in list(target_hwnds) + _find_shopbridge_window_hwnds():
+                        _minimize_window_reliably(hwnd)
+                    time.sleep(0.05)
+                break
+            time.sleep(0.05)
+
+    return True
+
+
+def _show_error_box(title: str, message: str) -> None:
+    if sys.platform == "win32":
+        with suppress(Exception):
+            ctypes.windll.user32.MessageBoxW(0, message, title, 0x00000010)
+            return
+    print(f"{title}: {message}", file=sys.stderr)
+
+
+def spawn_background_server(port: int, *, repo_dir: Path = PROJECT_ROOT) -> None:
+    python_exe = resolve_pythonw_executable(repo_dir)
+    flags = (DETACHED_PROCESS | CREATE_NO_WINDOW) if sys.platform == "win32" else 0
+    cmd = [str(python_exe), "-m", "app.desktop_launcher", "serve", "--port", str(port)]
+    subprocess.Popen(
+        cmd,
+        cwd=str(repo_dir),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        creationflags=flags,
+        close_fds=True,
+    )
+
+
+def run_server_process(port: int) -> int:
+    if is_server_healthy(port, timeout=0.5):
+        return 0
+
+    log_path = _logs_dir() / "server.log"
+    _rotate_log_if_needed(log_path)
+    log_stream = open(log_path, "a", encoding="utf-8", buffering=1)
+    sys.stdout = log_stream
+    sys.stderr = log_stream
+
+    import uvicorn
+
+    uvicorn.run(
+        "app.main:app",
+        host="0.0.0.0",
+        port=port,
+        log_level="info",
+        use_colors=False,
+    )
+    return 0
+
+
+def launch_shopbridge(
+    *,
+    port: int = DEFAULT_PORT,
+    minimized: bool = False,
+    startup: bool = False,
+    restart: bool = False,
+    no_pull: bool = False,
+    repo_dir: Path = PROJECT_ROOT,
+) -> int:
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    launcher_lock = InterProcessLock(DATA_DIR / "launcher.lock")
+    if not launcher_lock.acquire(timeout_seconds=15.0, poll_interval=0.15):
+        return 0
+
+    try:
+        app_url = f"http://127.0.0.1:{port}/pos"
+        healthy = is_server_healthy(port, timeout=0.75)
+
+        if restart and is_tcp_port_open(port):
+            _stop_listening_pids(port)
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline and is_tcp_port_open(port):
+                time.sleep(0.15)
+            healthy = False
+
+        if not healthy:
+            if is_tcp_port_open(port):
+                # Socket bound but /health failed; re-check once before clearing a hung process.
+                time.sleep(0.4)
+                if not is_server_healthy(port, timeout=0.75):
+                    _stop_listening_pids(port)
+                    deadline = time.monotonic() + 4.0
+                    while time.monotonic() < deadline and is_tcp_port_open(port):
+                        time.sleep(0.15)
+                else:
+                    healthy = True
+
+        if not healthy:
+            if not no_pull:
+                try_fast_git_pull(repo_dir=repo_dir, timeout_seconds=6.0)
+            spawn_background_server(port, repo_dir=repo_dir)
+            if not wait_for_server_ready(port, timeout_seconds=20.0):
+                log_file = _logs_dir() / "server.log"
+                tail = ""
+                if log_file.exists():
+                    with suppress(OSError):
+                        tail = "\n".join(log_file.read_text(encoding="utf-8", errors="ignore").splitlines()[-8:])
+                _show_error_box(
+                    "ShopBridge Startup Error",
+                    f"ShopBridge did not respond on {app_url}.\n\n{tail}".strip(),
+                )
+                return 1
+
+        launch_browser(app_url, repo_dir=repo_dir, minimized=minimized, startup=startup)
+        return 0
+    finally:
+        launcher_lock.release()
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="ShopBridge background server & app launcher")
+    parser.add_argument("action", nargs="?", default="launch", choices=("launch", "serve"))
+    parser.add_argument("--port", type=int, default=DEFAULT_PORT)
+    parser.add_argument("--minimized", action="store_true")
+    parser.add_argument("--startup", action="store_true")
+    parser.add_argument("--restart", action="store_true")
+    parser.add_argument("--no-pull", action="store_true")
+    args = parser.parse_args(argv)
+
+    if args.action == "serve":
+        return run_server_process(args.port)
+    return launch_shopbridge(
+        port=args.port,
+        minimized=args.minimized,
+        startup=args.startup,
+        restart=args.restart,
+        no_pull=args.no_pull,
+    )
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,18 +1,20 @@
 import asyncio
 from contextlib import asynccontextmanager
 import logging
+import os
 from datetime import datetime, timezone, timedelta
 
 from fastapi import FastAPI
 from fastapi.responses import RedirectResponse
 from fastapi.staticfiles import StaticFiles
-from sqlalchemy import delete
+from sqlalchemy import delete, text
 
-from app.config import STATIC_DIR
+from app.config import DATA_DIR, STATIC_DIR
 from app.db import init_db, SessionLocal
 from app.models import Sale
 from app.routes import families, pos, print_jobs, sales, scan, tally, templates as template_routes, variants, voice as voice_routes, workflow, receiving
-from app.services.backup_service import backup_manager
+from app.services.backup_service import backup_manager, resolve_sqlite_db_path
+from app.services.instance_lock import InterProcessLock
 
 
 def recover_interrupted_extraction_jobs(db) -> int:
@@ -36,49 +38,67 @@ def recover_interrupted_extraction_jobs(db) -> int:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    init_db()
-    
-    # Auto-delete bills older than 20 days
-    db = SessionLocal()
+    server_lock: InterProcessLock | None = None
+    if not os.getenv("PYTEST_CURRENT_TEST") and resolve_sqlite_db_path() is not None:
+        server_lock = InterProcessLock(DATA_DIR / "shopbridge.server.lock")
+        if not server_lock.acquire(timeout_seconds=1.5, poll_interval=0.1):
+            raise RuntimeError(
+                "Another ShopBridge server instance is already running for this data directory."
+            )
+
     try:
-        cutoff_date = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(days=20)
-        # We must use ORM delete to trigger 'delete-orphan' cascade on SaleItem
-        from sqlalchemy import select, update
-        from app.models import PosCart, PosCartItem
-        old_sales = db.scalars(select(Sale).where(Sale.created_at < cutoff_date)).all()
-        count = len(old_sales)
-        if count > 0:
-            sale_ids = [s.id for s in old_sales]
-            db.execute(update(PosCart).where(PosCart.source_sale_id.in_(sale_ids)).values(source_sale_id=None))
-            for sale in old_sales:
-                db.delete(sale)
-            db.commit()
-            logging.info(f"Auto-deleted {count} old bills on startup.")
+        init_db()
 
-        # Purge discarded and checked-out POS carts and their orphaned items
-        stale_cart_ids = db.scalars(
-            select(PosCart.id).where(PosCart.status.in_(["discarded", "checked_out"]))
-        ).all()
-        if stale_cart_ids:
-            db.execute(PosCartItem.__table__.delete().where(PosCartItem.cart_id.in_(stale_cart_ids)))
-            db.execute(PosCart.__table__.delete().where(PosCart.id.in_(stale_cart_ids)))
-            db.commit()
-            logging.info(f"Purged {len(stale_cart_ids)} discarded/checked-out POS carts on startup.")
+        # Auto-delete bills older than 20 days
+        db = SessionLocal()
+        try:
+            cutoff_date = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(days=20)
+            # We must use ORM delete to trigger 'delete-orphan' cascade on SaleItem
+            from sqlalchemy import select, update
+            from app.models import PosCart, PosCartItem
+            old_sales = db.scalars(select(Sale).where(Sale.created_at < cutoff_date)).all()
+            count = len(old_sales)
+            if count > 0:
+                sale_ids = [s.id for s in old_sales]
+                db.execute(update(PosCart).where(PosCart.source_sale_id.in_(sale_ids)).values(source_sale_id=None))
+                for sale in old_sales:
+                    db.delete(sale)
+                db.commit()
+                logging.info(f"Auto-deleted {count} old bills on startup.")
 
-        recovered = recover_interrupted_extraction_jobs(db)
-        if recovered:
-            logging.warning(f"Marked {recovered} interrupted AI extraction job(s) as FAILED on startup.")
-    except Exception as e:
-        logging.error(f"Failed to auto-delete old bills on startup: {e}")
-        db.rollback()
+            # Purge discarded and checked-out POS carts and their orphaned items
+            stale_cart_ids = db.scalars(
+                select(PosCart.id).where(PosCart.status.in_(["discarded", "checked_out"]))
+            ).all()
+            if stale_cart_ids:
+                db.execute(PosCartItem.__table__.delete().where(PosCartItem.cart_id.in_(stale_cart_ids)))
+                db.execute(PosCart.__table__.delete().where(PosCart.id.in_(stale_cart_ids)))
+                db.commit()
+                logging.info(f"Purged {len(stale_cart_ids)} discarded/checked-out POS carts on startup.")
+
+            recovered = recover_interrupted_extraction_jobs(db)
+            if recovered:
+                logging.warning(f"Marked {recovered} interrupted AI extraction job(s) as FAILED on startup.")
+        except Exception as e:
+            logging.error(f"Failed to auto-delete old bills on startup: {e}")
+            db.rollback()
+        finally:
+            db.close()
+
+        backup_manager.start()
+        try:
+            yield
+        finally:
+            backup_manager.stop()
+            if resolve_sqlite_db_path() is not None:
+                try:
+                    with SessionLocal() as ckpt_db:
+                        ckpt_db.execute(text("PRAGMA wal_checkpoint(PASSIVE)"))
+                except Exception:
+                    pass
     finally:
-        db.close()
-
-    backup_manager.start()
-    try:
-        yield
-    finally:
-        backup_manager.stop()
+        if server_lock is not None:
+            server_lock.release()
 
 
 app = FastAPI(title="ShopBridge", version="0.1.0", lifespan=lifespan)
@@ -140,6 +160,11 @@ async def serialize_pos_cart_mutations(request, call_next):
     if _should_trigger_r2_backup(request.url.path, request.method, response.status_code):
         backup_manager.notify_dirty()
     return response
+
+
+@app.get("/health")
+def health():
+    return {"ok": True, "pid": os.getpid()}
 
 
 @app.get("/")
