@@ -759,7 +759,14 @@ def test_decrease_negative_return_qty_and_card_checkout_and_pos_save_print_guard
         assert sale.payment_mode == "card"
 
         pos_html = client.get("/pos").text
-        for marker in ("openReceiptFallback", "clearBillMetaDrafts", "allowDuringBillNav", "optimisticReverseIds"):
+        for marker in (
+            "openReceiptFallback",
+            "clearBillMetaDrafts",
+            "allowDuringBillNav",
+            "optimisticReverseIds",
+            "focusAfterBarcodeLineReplace",
+            "resetGlobalScannerState",
+        ):
             assert marker in pos_html
 
         # Verify editing an existing sale via sale_edit + POST /pos/checkout/json replaces SaleItems cleanly

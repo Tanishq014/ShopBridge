@@ -20,6 +20,7 @@ from app.services.instance_lock import InterProcessLock
 DEFAULT_PORT = 8001
 CREATE_NO_WINDOW = 0x08000000
 DETACHED_PROCESS = 0x00000008
+SW_SHOWMAXIMIZED = 3
 SW_RESTORE = 9
 SW_MINIMIZE = 6
 SW_SHOWMINNOACTIVE = 7
@@ -243,18 +244,31 @@ def _restore_window_reliably(hwnd: int) -> None:
     user32.SetForegroundWindow(hwnd)
 
 
+def _maximize_window_reliably(hwnd: int, *, focus: bool = True) -> None:
+    if sys.platform != "win32":
+        return
+    user32 = ctypes.windll.user32
+    user32.ShowWindowAsync(hwnd, SW_SHOWMAXIMIZED)
+    if focus:
+        user32.SetForegroundWindow(hwnd)
+
+
 def launch_browser(
     app_url: str,
     *,
     repo_dir: Path = PROJECT_ROOT,
     minimized: bool = False,
+    maximized: bool = True,
     startup: bool = False,
 ) -> bool:
+    should_maximize = bool(maximized and not minimized)
     existing = _find_shopbridge_window_hwnds()
     if existing:
         if minimized:
             for hwnd in existing:
                 _minimize_window_reliably(hwnd)
+        elif should_maximize:
+            _maximize_window_reliably(existing[0], focus=not startup)
         elif not startup:
             _restore_window_reliably(existing[0])
         return True
@@ -273,6 +287,8 @@ def launch_browser(
     ]
     if minimized:
         args.append("--start-minimized")
+    elif should_maximize:
+        args.append("--start-maximized")
 
     before_hwnds = {hwnd for hwnd, _ in _enum_chrome_windows_windows()}
 
@@ -282,11 +298,14 @@ def launch_browser(
         if minimized:
             si.dwFlags |= STARTF_USESHOWWINDOW
             si.wShowWindow = SW_SHOWMINNOACTIVE
+        elif should_maximize:
+            si.dwFlags |= STARTF_USESHOWWINDOW
+            si.wShowWindow = SW_SHOWMAXIMIZED
         kwargs["startupinfo"] = si
 
     subprocess.Popen(args, **kwargs)
 
-    if sys.platform == "win32" and minimized:
+    if sys.platform == "win32" and (minimized or should_maximize):
         deadline = time.monotonic() + 15.0
         target_hwnds: set[int] = set()
         while time.monotonic() < deadline:
@@ -303,17 +322,24 @@ def launch_browser(
                     or "receiving" in title_lower
                 ):
                     target_hwnds.add(hwnd)
-                    _minimize_window_reliably(hwnd)
+                    if minimized:
+                        _minimize_window_reliably(hwnd)
+                    else:
+                        _maximize_window_reliably(hwnd, focus=not startup)
             for hwnd in _find_shopbridge_window_hwnds():
                 target_hwnds.add(hwnd)
-                _minimize_window_reliably(hwnd)
+                if minimized:
+                    _minimize_window_reliably(hwnd)
+                else:
+                    _maximize_window_reliably(hwnd, focus=not startup)
             if target_hwnds:
-                # Hold minimized across Chrome's delayed Preferences placement restore.
-                hold_until = time.monotonic() + 1.5
-                while time.monotonic() < hold_until:
-                    for hwnd in list(target_hwnds) + _find_shopbridge_window_hwnds():
-                        _minimize_window_reliably(hwnd)
-                    time.sleep(0.05)
+                if minimized:
+                    # Hold minimized across Chrome's delayed Preferences placement restore.
+                    hold_until = time.monotonic() + 1.5
+                    while time.monotonic() < hold_until:
+                        for hwnd in list(target_hwnds) + _find_shopbridge_window_hwnds():
+                            _minimize_window_reliably(hwnd)
+                        time.sleep(0.05)
                 break
             time.sleep(0.05)
 
@@ -369,6 +395,7 @@ def launch_shopbridge(
     *,
     port: int = DEFAULT_PORT,
     minimized: bool = False,
+    maximized: bool = True,
     startup: bool = False,
     restart: bool = False,
     no_pull: bool = False,
@@ -418,7 +445,13 @@ def launch_shopbridge(
                 )
                 return 1
 
-        launch_browser(app_url, repo_dir=repo_dir, minimized=minimized, startup=startup)
+        launch_browser(
+            app_url,
+            repo_dir=repo_dir,
+            minimized=minimized,
+            maximized=(maximized and not minimized),
+            startup=startup,
+        )
         return 0
     finally:
         launcher_lock.release()
@@ -429,6 +462,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("action", nargs="?", default="launch", choices=("launch", "serve"))
     parser.add_argument("--port", type=int, default=DEFAULT_PORT)
     parser.add_argument("--minimized", action="store_true")
+    parser.add_argument("--maximized", action="store_true")
     parser.add_argument("--startup", action="store_true")
     parser.add_argument("--restart", action="store_true")
     parser.add_argument("--no-pull", action="store_true")
@@ -439,6 +473,7 @@ def main(argv: list[str] | None = None) -> int:
     return launch_shopbridge(
         port=args.port,
         minimized=args.minimized,
+        maximized=(not args.minimized),
         startup=args.startup,
         restart=args.restart,
         no_pull=args.no_pull,

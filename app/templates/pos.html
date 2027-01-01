@@ -830,6 +830,34 @@
       }
     }
 
+    function focusAfterBarcodeLineReplace(replacedCart, replacementId, replacedRowIndex = -1) {
+      const items = (replacedCart && replacedCart.items) || (state.cart && state.cart.items) || [];
+      const rowIndex = items.findIndex(row => String(row.id) === String(replacementId));
+      const wasMerged = Boolean(replacedCart && replacedCart.merged_item_id && rowIndex !== replacedRowIndex);
+      const item = rowIndex >= 0 ? items[rowIndex] : null;
+
+      if (item && !wasMerged) {
+        if (item.missing_price || !String(item.selling_price || "").trim() || Number(item.selling_price) === 0) {
+          if (!String(item.mrp || "").trim()) {
+            focusCartField(rowIndex, "mrp", true);
+          } else {
+            focusCartField(rowIndex, "rate", true);
+          }
+          return;
+        }
+      }
+
+      const startSearchIdx = wasMerged ? Math.max(0, replacedRowIndex) : (rowIndex >= 0 ? rowIndex + 1 : 0);
+      const nextManualIdx = items.findIndex((row, idx) => (
+        idx >= startSearchIdx && (row.is_manual_line || row.source_type === "manual" || row.missing_price)
+      ));
+      if (nextManualIdx >= 0) {
+        focusCartField(nextManualIdx, "item", true);
+        return;
+      }
+      focusItemInput(false);
+    }
+
     function focusNextBillingField(itemId, preferredField = null) {
       const rowIndex = (state.cart.items || []).findIndex(row => String(row.id) === String(itemId));
       const item = rowIndex >= 0 ? state.cart.items[rowIndex] : null;
@@ -2088,7 +2116,11 @@
           const replaced = await replaceCartItem(editItem.id, item, "Line item replaced.");
           if (replaced) {
             const replacementId = (replaced.item && replaced.item.id) || replaced.merged_item_id || editItem.id;
-            focusNextBillingField(replacementId, "qty");
+            if (item.result_type === "tally_item") {
+              focusNextBillingField(replacementId, "qty");
+            } else {
+              focusAfterBarcodeLineReplace(replaced, replacementId, rowIndex);
+            }
           } else {
             focusCartField(rowIndex, fieldName, true);
           }
@@ -3370,7 +3402,7 @@
               closeSuggestions(true);
               resetActiveEditState();
               const replacementId = (replaced.item && replaced.item.id) || replaced.merged_item_id || itemId;
-              focusNextBillingField(replacementId, "qty");
+              focusAfterBarcodeLineReplace(replaced, replacementId, rowIndex);
               return;
             }
           }
@@ -4846,69 +4878,124 @@
 
     let globalScannerBuffer = "";
     let globalScannerLastTime = 0;
+    let globalScannerIntervals = [];
+    let globalScannerTarget = null;
+    let globalScannerPreValue = null;
+    let globalScannerPreDirty = false;
+    let globalScannerPreOriginal = "";
+    let globalScannerPreBillDateModified = false;
+
+    function resetGlobalScannerState() {
+      globalScannerBuffer = "";
+      globalScannerIntervals = [];
+      globalScannerTarget = null;
+      globalScannerPreValue = null;
+      globalScannerPreDirty = false;
+      globalScannerPreOriginal = "";
+      globalScannerPreBillDateModified = false;
+    }
 
     document.addEventListener("keydown", async event => {
       if (event.repeat || event.ctrlKey || event.metaKey || event.altKey) {
-        if (!event.repeat) globalScannerBuffer = "";
+        if (!event.repeat) resetGlobalScannerState();
         return;
       }
 
       const anyDialogOpen = Array.from(document.querySelectorAll("dialog")).some(d => d.open);
       if (anyDialogOpen) {
-        globalScannerBuffer = "";
+        resetGlobalScannerState();
         return;
       }
 
       const active = document.activeElement;
-      const activeTag = active && active.tagName ? active.tagName : "";
       const isLineInput = Boolean(active && active.classList && active.classList.contains("pos-line-input"));
       const isSearchInput = active === searchInput;
-      if (!isSearchInput && !isLineInput && ["INPUT", "TEXTAREA", "SELECT"].includes(activeTag)) {
-        globalScannerBuffer = "";
-        return;
-      }
 
       const now = Date.now();
-      if (now - globalScannerLastTime > 60) {
-        globalScannerBuffer = "";
+      const gap = globalScannerLastTime ? (now - globalScannerLastTime) : 0;
+      if (!globalScannerBuffer || gap > 85 || active !== globalScannerTarget) {
+        resetGlobalScannerState();
+        globalScannerTarget = active;
+        if (active && typeof active.value === "string") {
+          globalScannerPreValue = active.value;
+        }
+        globalScannerPreDirty = Boolean(state.activeEditDirty);
+        globalScannerPreOriginal = String(state.activeEditOriginalValue ?? "");
+        globalScannerPreBillDateModified = Boolean(state.billDateManuallyModified);
+      } else if (gap > 0) {
+        globalScannerIntervals.push(gap);
       }
       globalScannerLastTime = now;
 
       if (event.key.length === 1 && !/\s/.test(event.key)) {
         globalScannerBuffer += event.key;
-        if (globalScannerBuffer.length > 30) globalScannerBuffer = globalScannerBuffer.slice(-30);
+        if (globalScannerBuffer.length > 32) globalScannerBuffer = globalScannerBuffer.slice(-32);
       } else if (event.key === "Enter") {
         const checkBuffer = globalScannerBuffer.toUpperCase();
-        globalScannerBuffer = "";
-        
+        const intervals = globalScannerIntervals.slice();
+        const avgGap = intervals.length ? (intervals.reduce((a, b) => a + b, 0) / intervals.length) : 999;
+        const preValue = globalScannerPreValue;
+        const preTarget = globalScannerTarget;
+        const preDirty = globalScannerPreDirty;
+        const preOriginal = globalScannerPreOriginal;
+        const preBillDateModified = globalScannerPreBillDateModified;
+        resetGlobalScannerState();
+
         const isCommand = checkBuffer.endsWith("SAVE-PRINT") || checkBuffer.endsWith("*SAVE-PRINT*");
         const isLineItemInput = Boolean(active && active.classList && active.classList.contains("pos-item-input"));
-        const isFastScan = checkBuffer.length >= 5 && !(isLineItemInput && !searchPanel.hidden);
+        const inCatalog = Boolean(
+          checkBuffer && state.exactBarcodeMap && state.exactBarcodeMap.has(checkBuffer)
+        );
+        const isBarcodeShape =
+          checkBuffer.length >= 5 ||
+          (checkBuffer.length >= 4 && (inCatalog || /[A-Z]/.test(checkBuffer)));
+        const isRapidBurst =
+          isBarcodeShape &&
+          intervals.length >= 2 &&
+          (avgGap <= 42 || (inCatalog && avgGap <= 75));
 
-        if (isCommand || (isFastScan && !isSearchInput)) {
+        if (isCommand || (isRapidBurst && !isSearchInput)) {
           event.preventDefault();
           event.stopPropagation();
-          
+
           let lineItemId = null;
-          if (isLineItemInput && active && active.dataset && active.dataset.cartItemId) {
-            lineItemId = active.dataset.cartItemId;
+          let lineRowIndex = -1;
+          let lineFieldName = "";
+          if (isLineInput && active && active.dataset) {
+            lineFieldName = active.dataset.cartField || "";
+            lineRowIndex = Number(active.dataset.cartRowIndex ?? -1);
+            if (isLineItemInput && active.dataset.cartItemId) {
+              lineItemId = active.dataset.cartItemId;
+            }
           }
 
           if (active) {
             if (active === searchInput) {
               active.value = "";
-            } else if (active.tagName === "INPUT" || active.tagName === "TEXTAREA") {
-               if (typeof active.value === "string" && active.value.toUpperCase().endsWith(checkBuffer)) {
-                  active.value = active.value.slice(0, -checkBuffer.length);
-                  active.dispatchEvent(new Event("input", { bubbles: true }));
-               }
-            }
-            if (active !== searchInput && !lineItemId) {
-              active.blur();
+              state.lastAcceptedSearchInput = "";
+            } else if (active === preTarget && preValue !== null && typeof active.value === "string") {
+              active.value = preValue;
+              if (active === buyerNameInput) {
+                state.buyerNameDraft = preValue;
+              } else if (active === billDateInput) {
+                state.billDateDraft = preValue;
+                state.billDateManuallyModified = preBillDateModified;
+              }
+            } else if (typeof active.value === "string" && active.value.toUpperCase().endsWith(checkBuffer)) {
+              active.value = active.value.slice(0, -checkBuffer.length);
             }
           }
-          
+
           if (isCommand) {
+            if (isLineInput && active && active.dataset && active.dataset.cartItemId) {
+              state.skipNextChangeSaveFor = {
+                itemId: active.dataset.cartItemId,
+                fieldName: active.dataset.cartField || "",
+              };
+            }
+            if (active && active !== searchInput) {
+              active.blur();
+            }
             void addBarcode("SAVE-PRINT", true, true, true);
           } else if (lineItemId) {
             closeSuggestions(true);
@@ -4918,16 +5005,35 @@
             state.focusTransition = false;
             if (replaced) {
               const replacementId = (replaced.item && replaced.item.id) || replaced.merged_item_id || lineItemId;
-              focusNextBillingField(replacementId, "qty");
+              focusAfterBarcodeLineReplace(replaced, replacementId, lineRowIndex);
             }
           } else {
+            if (isLineInput && active && active.dataset && active.dataset.cartItemId && lineFieldName) {
+              state.activeEditDirty = preDirty;
+              state.activeEditOriginalValue = preOriginal;
+              state.skipNextChangeSaveFor = {
+                itemId: active.dataset.cartItemId,
+                fieldName: lineFieldName,
+              };
+              if (preDirty && Number.isFinite(lineRowIndex) && lineRowIndex >= 0) {
+                void saveCartField(lineRowIndex, lineFieldName);
+              }
+            }
+            if (active && active !== searchInput) {
+              state.focusTransition = true;
+              active.blur();
+              state.focusTransition = false;
+            }
             searchInput.value = "";
+            state.lastAcceptedSearchInput = "";
+            closeSuggestions(true);
+            focusItemInput(false);
             void addBarcode(checkBuffer, true, true, true);
           }
           return;
         }
       } else {
-        globalScannerBuffer = "";
+        resetGlobalScannerState();
       }
     }, { capture: true });
 

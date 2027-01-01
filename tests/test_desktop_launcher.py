@@ -53,6 +53,23 @@ def test_launch_shopbridge_reuses_healthy_server_without_killing(tmp_path: Path)
     assert len(browser_calls) == 1
     assert browser_calls[0][0] == "http://127.0.0.1:8001/pos"
     assert browser_calls[0][1]["minimized"] is True
+    assert browser_calls[0][1]["maximized"] is False
+    assert browser_calls[0][1]["startup"] is True
+
+
+def test_launch_shopbridge_defaults_to_maximized(tmp_path: Path):
+    browser_calls = []
+    with (
+        patch.object(desktop_launcher, "DATA_DIR", tmp_path),
+        patch.object(desktop_launcher, "is_server_healthy", return_value=True),
+        patch.object(desktop_launcher, "launch_browser", side_effect=lambda url, **kw: browser_calls.append((url, kw)) or True),
+    ):
+        rc = desktop_launcher.main(["--startup", "--maximized"])
+
+    assert rc == 0
+    assert len(browser_calls) == 1
+    assert browser_calls[0][1]["minimized"] is False
+    assert browser_calls[0][1]["maximized"] is True
     assert browser_calls[0][1]["startup"] is True
 
 
