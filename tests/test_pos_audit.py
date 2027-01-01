@@ -778,6 +778,7 @@ def test_decrease_negative_return_qty_and_card_checkout_and_pos_save_print_guard
         edited_sale = db_session.get(Sale, created_sale_id)
         assert edited_sale is not None
         assert edited_sale.buyer_name == "EDITED BUYER"
+        assert edited_sale.payment_mode == "card"
         assert len(edited_sale.items) == 2
         assert edited_sale.items[0].qty == 5
     finally:

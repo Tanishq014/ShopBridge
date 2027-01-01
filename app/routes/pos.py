@@ -1192,9 +1192,15 @@ def pos_checkout(
 
 
 def _pos_checkout_json_sync(payload: dict, db: Session):
-    payment = (payload.get("payment_mode") or "cash").strip().lower() or "cash"
+    raw_payment_mode = payload.get("payment_mode")
+    raw_upi_vpa = payload.get("upi_vpa")
+    has_explicit_payment = bool(
+        (raw_payment_mode is not None and str(raw_payment_mode).strip())
+        or (raw_upi_vpa is not None and str(raw_upi_vpa).strip())
+    )
+    payment = (str(raw_payment_mode or "cash")).strip().lower() or "cash"
     notes = str(payload.get("notes") or "").strip()
-    upi_vpa = str(payload.get("upi_vpa") or "").strip()
+    upi_vpa = str(raw_upi_vpa or "").strip()
     buyer_name = str(payload.get("buyer_name") or "").strip() or None
     bill_date = str(payload.get("bill_date") or "").strip() or None
 
@@ -1219,7 +1225,15 @@ def _pos_checkout_json_sync(payload: dict, db: Session):
     try:
         if cart.cart_mode == "sale_edit":
             from app.services.sales_service import save_sale_edit_cart
-            sale = save_sale_edit_cart(db, cart, payment_mode=payment, notes=notes, upi_vpa=upi_vpa, buyer_name=buyer_name, bill_date=bill_date)
+            sale = save_sale_edit_cart(
+                db,
+                cart,
+                payment_mode=payment if has_explicit_payment else None,
+                notes=notes,
+                upi_vpa=upi_vpa if has_explicit_payment else None,
+                buyer_name=buyer_name,
+                bill_date=bill_date,
+            )
         else:
             sale = checkout_cart(db, cart, payment_mode=payment, notes=notes, upi_vpa=upi_vpa, buyer_name=buyer_name, bill_date=bill_date)
     except CheckoutError as exc:

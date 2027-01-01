@@ -214,7 +214,7 @@ def save_sale_edit_cart(
     db: Session,
     cart: PosCart | None,
     *,
-    payment_mode: str = "cash",
+    payment_mode: str | None = "cash",
     notes: str | None = None,
     upi_vpa: str | None = None,
     buyer_name: str | None = None,
@@ -241,7 +241,6 @@ def save_sale_edit_cart(
             raise CheckoutError("Original sale was not found.")
 
         sale_items, subtotal = _build_sale_items(db, cart)
-        payment = (payment_mode or "cash").strip().lower() or "cash"
         clean_notes = (notes or "").strip() or None
         parsed_date = _parse_bill_date(bill_date)
         buyer = _clean_buyer_name(buyer_name)
@@ -252,10 +251,12 @@ def save_sale_edit_cart(
         sale.items.extend(sale_items)
         sale.subtotal = money(subtotal)
         sale.total = money(subtotal)
-        sale.payment_mode = payment
+        if payment_mode is not None:
+            sale.payment_mode = (payment_mode or "cash").strip().lower() or "cash"
+        if upi_vpa is not None:
+            sale.upi_vpa = upi_vpa
         sale.buyer_name = buyer
         sale.notes = clean_notes
-        sale.upi_vpa = upi_vpa
         if parsed_date:
             sale.created_at = parsed_date
         cart.status = "discarded"

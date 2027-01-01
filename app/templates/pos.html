@@ -431,12 +431,34 @@
       document.body.appendChild(iframe);
     }
 
-    function setBillDateDraft(value = "") {
+    function setBillDateDraft(value = "", { manual = Boolean(value) } = {}) {
       state.billDateDraft = value || currentLocalDateTimeValue();
-      state.billDateManuallyModified = Boolean(value);
+      state.billDateManuallyModified = Boolean(manual);
       if (billDateInput && document.activeElement !== billDateInput) {
         billDateInput.value = state.billDateDraft;
       }
+    }
+
+    function printSaleDirectOrFallback(saleId, successPrefix = "Bill finalized.") {
+      if (!saleId) {
+        return;
+      }
+      console.log("[Direct Print] Initiating direct print for sale_id:", saleId);
+      fetch(`/sales/${saleId}/receipt/direct`, { method: "POST" })
+        .then(res => res.json())
+        .then(resData => {
+          if (resData.ok) {
+            setStatus(`${successPrefix} ${resData.message || "Receipt sent to printer."}`, "success");
+          } else {
+            openReceiptFallback(saleId);
+            setStatus(`${successPrefix} Printing receipt...`, "success");
+          }
+        })
+        .catch(err => {
+          console.error("[Direct Print] Fetch error:", err);
+          openReceiptFallback(saleId);
+          setStatus(`${successPrefix} Printing receipt...`, "success");
+        });
     }
 
     function resetActiveEditState() {
@@ -704,10 +726,12 @@
         state.openedSaleMode = "edit";
         state.loadedSaleBillNumber = data.bill_number || "";
         state.buyerNameDraft = (data.cart && data.cart.buyer_name) || "";
+        setBillDateDraft(
+          data.cart && data.cart.bill_date ? data.cart.bill_date.slice(0, 16) : "",
+          { manual: false },
+        );
         if (data.held_active_cart_id !== null && data.held_active_cart_id !== undefined) {
           state.returnHeldCartId = data.held_active_cart_id;
-        } else if (data.message !== "Saved bill is already open in POS." && data.message !== "Saved bill is already open for editing.") {
-          state.returnHeldCartId = null;
         }
         state.loadedSaleDirty = false;
         state.selectedIndex = -1;
@@ -1509,16 +1533,15 @@
       if (state.cart && state.cart.cart_id) {
         const activeIndex = combined.findIndex(item => {
           if (item.type === "open" && item.id === state.cart.cart_id) return true;
-          if (item.type === "sale" && state.cart.cart_mode === "sale_edit" &&
-              item.id === state.cart.source_sale_id) return true;
+          if (state.cart.cart_mode === "sale_edit") {
+            if (item.type === "sale" && item.id === state.cart.source_sale_id) return true;
+            if (item.type === "held" && item.cart_mode === "sale_edit" && item.source_sale_id === state.cart.source_sale_id) return true;
+          }
           return false;
         });
 
-        if (activeIndex >= 0) {
-          state.billNavIndex = activeIndex;
-          state.heldSelectionActive = true;
-        } else {
-          state.billNavIndex = -1;
+        state.billNavIndex = activeIndex >= 0 ? activeIndex : -1;
+        if (activeIndex < 0) {
           state.heldSelectionActive = false;
         }
       } else {
@@ -1624,6 +1647,11 @@
         } else {
           setPreviewState(false, null);
         }
+        state.buyerNameDraft = (data.cart && data.cart.buyer_name) || "";
+        setBillDateDraft(
+          data.cart && data.cart.bill_date ? data.cart.bill_date.slice(0, 16) : "",
+          { manual: false },
+        );
 
         renderCart(data.cart);
         // Reset nav index - list will change after loadBillNavItems, let it recalculate.
@@ -1786,8 +1814,10 @@
           return false;
         }
 
+        const preservedReturnHeldCartId = state.returnHeldCartId;
         state.loadedSaleDirty = false;
         setPreviewState(false, null);
+        state.returnHeldCartId = preservedReturnHeldCartId;
         clearBillMetaDrafts();
         renderCart(data.cart);
         return true;
@@ -1805,6 +1835,9 @@
 
         clearBillMetaDrafts();
         renderCart(data.cart);
+        if (data.held && data.held.id) {
+          state.returnHeldCartId = data.held.id;
+        }
         state.billNavIndex = -1;
         state.heldSelectionActive = false;
         await loadBillNavItems();
@@ -1852,15 +1885,16 @@
           newIndex = index;
         }
 
-        state.billNavIndex = newIndex;
-        state.heldSelectionActive = true;
-        renderBillNavItems();
-
         if (targetItem.type === "held") {
           await resumeHeldBillById(targetItem.id);
         } else {
           await loadSaleForEdit(targetItem.id, {skipDiscardConfirm: true});
         }
+        if (state.billNavIndex < 0 && newIndex >= 0 && newIndex < state.billNavItems.length) {
+          state.billNavIndex = newIndex;
+        }
+        state.heldSelectionActive = false;
+        updateBillNavSelectionDom();
       } finally {
         state.billNavBusy = false;
         renderBillNavItems();
@@ -1906,7 +1940,11 @@
         if (res.ok) {
           const data = await res.json();
           if (data.items && data.items.length > 0) {
-            state.billNavItems.push(...data.items);
+            const seenSales = new Set(
+              state.billNavItems.filter(i => i.type === "sale").map(i => String(i.id))
+            );
+            const fresh = data.items.filter(i => i.type !== "sale" || !seenSales.has(String(i.id)));
+            state.billNavItems.push(...fresh);
             renderBillNavItems();
           }
           state.hasMoreRecentSales = data.has_more ?? (!data.items || data.items.length < 10 ? false : true);
@@ -2091,6 +2129,7 @@
         state.buyerNameCartId = state.cart.cart_id || null;
         state.buyerNameDraft = state.cart.buyer_name || "";
         state.billDateCartId = state.cart.cart_id || null;
+        state.billDateManuallyModified = false;
         state.billDateDraft = state.cart.bill_date ? state.cart.bill_date.slice(0, 16) : currentLocalDateTimeValue();
       }
 
@@ -2119,7 +2158,7 @@
           }
         }
         if (billDateInput && state.cart.bill_date && document.activeElement !== billDateInput) {
-          if (!state.billDateDraft) {
+          if (!state.billDateManuallyModified) {
             state.billDateDraft = state.cart.bill_date.slice(0, 16);
           }
           billDateInput.value = state.billDateDraft;
@@ -3061,6 +3100,10 @@
       const rowIndex = Number(input.dataset.cartRowIndex);
       const fieldName = input.dataset.cartField;
       const itemId = input.dataset.cartItemId;
+      if (state.heldSelectionActive) {
+        state.heldSelectionActive = false;
+        updateBillNavSelectionDom();
+      }
       setLineEditActive(true);
       state.lastLineEdit = {itemId, fieldName};
       state.selectedIndex = rowIndex;
@@ -3265,6 +3308,7 @@
         mrpCalcApplyBtn.addEventListener("click", onApplyClick);
         
         mrpCalcModal.addEventListener("close", () => {
+           if (mrpCalcModal.open) return;
            mrpCalcInput.removeEventListener("keydown", onCalcKeydown);
            mrpCalcApplyBtn.removeEventListener("click", onApplyClick);
            if (mrpCalcModal.returnValue !== "apply") {
@@ -3289,7 +3333,7 @@
         return;
       }
 
-      if (event.key === "Enter") {
+      if (event.key === "Enter" && !event.ctrlKey && !event.shiftKey && !event.metaKey && !event.altKey) {
         if (event.repeat) {
           event.preventDefault();
           event.stopPropagation();
@@ -4264,6 +4308,21 @@
       if (!await waitForPendingLineSaves()) {
         return false;
       }
+      const isUnmodifiedManualSalePrint = Boolean(
+        printAfterSave &&
+        state.cart &&
+        state.cart.cart_mode === "sale_edit" &&
+        state.previewSaleId &&
+        !state.loadedSaleDirty &&
+        (state.cart.items || []).some(item => item.source_type === "manual" || item.is_manual_line)
+      );
+      if (isUnmodifiedManualSalePrint) {
+        state.selectedUpiVpa = null;
+        searchInput.value = "";
+        focusItemInput(false);
+        printSaleDirectOrFallback(state.previewSaleId, "Saved bill loaded.");
+        return state.previewSaleId;
+      }
       if (!canCheckoutCurrentCart()) {
         return false;
       }
@@ -4297,7 +4356,13 @@
             headers: {"Content-Type": "application/json"},
             body: JSON.stringify(payload)
           });
-          const data = await response.json();
+          const rawText = await response.text();
+          let data = {};
+          try {
+            data = rawText ? JSON.parse(rawText) : {};
+          } catch (parseErr) {
+            data = { ok: false, message: rawText && rawText.length < 180 ? rawText : `Could not save bill (HTTP ${response.status}).` };
+          }
           if (response.ok && data.ok) {
              state.loadedSaleDirty = false;
              setPreviewState(false, null);
@@ -4319,34 +4384,14 @@
              focusItemInput(false);
              
              if (printAfterSave && data.sale_id) {
-               console.log("[Direct Print] POS Checkout: Initiating direct print for sale_id:", data.sale_id);
-               fetch(`/sales/${data.sale_id}/receipt/direct`, { method: "POST" })
-                 .then(res => {
-                   console.log("[Direct Print] Response received:", res.status, res.statusText);
-                   return res.json();
-                 })
-                 .then(resData => {
-                   console.log("[Direct Print] Response data:", resData);
-                   if (resData.ok) {
-                     console.log("[Direct Print] Success.");
-                     setStatus("Bill finalized. " + (resData.message || "Receipt sent to printer."), "success");
-                   } else {
-                     console.warn("[Direct Print] Not ok, fallback. Error:", resData.error);
-                     openReceiptFallback(data.sale_id);
-                     setStatus("Bill finalized. Printing receipt...", "success");
-                   }
-                 })
-                 .catch(err => {
-                   console.error("[Direct Print] Fetch error:", err);
-                   openReceiptFallback(data.sale_id);
-                   setStatus("Bill finalized. Printing receipt...", "success");
-                 });
+               printSaleDirectOrFallback(data.sale_id, "Bill finalized.");
              } else {
                setStatus("Bill finalized. Started a new bill.", "success");
              }
              return data.sale_id || true;
           } else {
-             setStatus(data.message || "Could not save bill.", "error");
+             setStatus(data.message || data.detail || "Could not save bill.", "error");
+             playBeep(false);
              state.checkoutSubmitting = false;
              checkoutButton.disabled = false;
              checkoutButton.textContent = getCheckoutButtonLabel();
@@ -4355,15 +4400,21 @@
                const rowIndex = (state.cart.items || []).findIndex(item => String(item.id) === String(data.cart_item_id));
                if (rowIndex >= 0) {
                  focusCartField(rowIndex, data.field_name, true);
+               } else {
+                 focusItemInput(false);
                }
+             } else {
+               focusItemInput(false);
              }
              return false;
            }
         } catch (e) {
           setStatus("Could not save bill.", "error");
+          playBeep(false);
           state.checkoutSubmitting = false;
           checkoutButton.disabled = false;
           checkoutButton.textContent = getCheckoutButtonLabel();
+          focusItemInput(false);
           return false;
         }
       } else {
@@ -4373,6 +4424,10 @@
     }
 
     searchInput.addEventListener("focus", () => {
+      if (state.heldSelectionActive) {
+        state.heldSelectionActive = false;
+        updateBillNavSelectionDom();
+      }
       if (state.suggestionMode === "edit") {
         closeSuggestions(true);
         resetActiveEditState();
@@ -4404,7 +4459,7 @@
           return;
         }
       }
-      if (event.key === "Enter") {
+      if (event.key === "Enter" && !event.ctrlKey && !event.shiftKey && !event.metaKey && !event.altKey) {
         if (event.repeat) {
           event.preventDefault();
           event.stopPropagation();
@@ -4462,6 +4517,9 @@
         }
       }
       if (event.key === "Escape") {
+        if (!searchInput.value && searchPanel.hidden && (state.previewMode || state.heldSelectionActive)) {
+          return;
+        }
         event.preventDefault();
         event.stopPropagation();
         searchInput.value = "";
@@ -4591,11 +4649,9 @@
           ctrlAModal.removeEventListener("close", onClose);
           document.removeEventListener("keydown", onKeyDown, true);
           if (ctrlAModal.open) {
-            ctrlAModal.addEventListener("close", () => {
-              focusItemInput(false);
-            }, {once: true});
             ctrlAModal.close();
           }
+          state.ctrlAModalOpen = false;
           resolve(value);
         }
         function onClick(event) {
@@ -4615,7 +4671,7 @@
         }
         function onKeyDown(event) {
           if (document.activeElement === buyerNameInput) {
-            if (event.key === "Enter") {
+            if (event.key === "Enter" && !event.ctrlKey && !event.shiftKey && !event.metaKey && !event.altKey) {
               event.preventDefault();
               event.stopPropagation();
               ctrlAModal.querySelector('button[value="save_print"]')?.focus();
@@ -4667,6 +4723,10 @@
             }
           }
 
+          if (event.ctrlKey || event.metaKey || event.altKey) {
+            return;
+          }
+
           const upi = state.upiSettings || {};
           let matchedUpiVpa = null;
           let isEnter = event.key === "Enter" || event.key.toLowerCase() === "y";
@@ -4707,6 +4767,8 @@
           }
         }
         function onClose() {
+          // Ignore stale queued 'close' events from a previous showModal() session after reopening
+          if (ctrlAModal.open) return;
           if (!resolved) {
             state.selectedUpiVpa = null;
           }
@@ -4936,7 +4998,7 @@
         if (state.billNavBusy) {
           return;
         }
-        await checkoutNow();
+        await checkoutNow({silentAfterSave: true, skipConfirm: true, printAfterSave: true});
         return;
       }
       if (event.key === "PageUp" || event.key === "PageDown") {
@@ -4944,11 +5006,17 @@
         if (state.billNavBusy) {
           return;
         }
-        if (isEditingOtherField || (active === searchInput && searchInput.value.trim())) {
+        if (!searchPanel.hidden && suggestionOptionCount()) {
           return;
         }
-        if (isLineInput && !await saveFocusedLineInput()) {
-          return;
+        if (isEditingOtherField && active && typeof active.blur === "function") {
+          active.blur();
+        }
+        if (isLineInput && state.activeEditDirty) {
+          const saved = await saveFocusedLineInput();
+          if (!saved && !(state.cart && state.cart.cart_mode === "sale_edit" && !state.loadedSaleDirty)) {
+            return;
+          }
         }
         await navigateBillList(event.key === "PageUp" ? 1 : -1);
         return;
@@ -5056,6 +5124,7 @@
       buyerNameInput.addEventListener("input", () => {
         buyerNameInput.value = buyerNameInput.value.toUpperCase();
         state.buyerNameDraft = buyerNameInput.value;
+        markLoadedSaleDirty();
       });
     }
     
@@ -5120,6 +5189,7 @@
       billDateInput.addEventListener("input", () => {
         state.billDateManuallyModified = true;
         state.billDateDraft = billDateInput.value || currentLocalDateTimeValue();
+        markLoadedSaleDirty();
       });
       window.setInterval(() => {
         if (!state.billDateManuallyModified && (!state.cart || state.cart.cart_mode !== "sale_edit") && document.activeElement !== billDateInput) {
