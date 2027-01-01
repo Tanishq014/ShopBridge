@@ -214,7 +214,13 @@ def _find_shopbridge_window_hwnds() -> list[int]:
     matches: list[int] = []
     for hwnd, title in _enum_chrome_windows_windows():
         lowered = title.lower()
-        if "shopbridge" in lowered or "127.0.0.1:8001" in lowered or lowered.startswith("pos "):
+        if (
+            "shopbridge" in lowered
+            or "127.0.0.1:8001" in lowered
+            or lowered.startswith("pos ")
+            or "smart stock receiving" in lowered
+            or lowered.startswith("receiving - ")
+        ):
             matches.append(hwnd)
     return matches
 
@@ -281,7 +287,7 @@ def launch_browser(
     subprocess.Popen(args, **kwargs)
 
     if sys.platform == "win32" and minimized:
-        deadline = time.monotonic() + 6.0
+        deadline = time.monotonic() + 15.0
         target_hwnds: set[int] = set()
         while time.monotonic() < deadline:
             current = {hwnd: title for hwnd, title in _enum_chrome_windows_windows()}
@@ -290,9 +296,11 @@ def launch_browser(
                 title_lower = current[hwnd].lower()
                 if (
                     not title_lower
+                    or "untitled" in title_lower
                     or "shopbridge" in title_lower
                     or "127.0.0.1" in title_lower
                     or "pos" in title_lower
+                    or "receiving" in title_lower
                 ):
                     target_hwnds.add(hwnd)
                     _minimize_window_reliably(hwnd)
