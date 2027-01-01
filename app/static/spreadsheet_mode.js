@@ -4,6 +4,74 @@ document.addEventListener('DOMContentLoaded', () => {
     const itemList = document.getElementById('item-list');
     const workspaceFilters = document.querySelector('.workspace-filters');
     const modeToggle = document.getElementById('grid-toggle-pricing-mode');
+    const gridOpenTemplateBtn = document.getElementById('grid-open-template-btn');
+    const gridRefreshFieldsBtn = document.getElementById('grid-refresh-fields-btn');
+    const gridTemplateActionStatus = document.getElementById('grid-template-action-status');
+
+    function setGridTemplateStatus(message, isError = false) {
+        if (!gridTemplateActionStatus) return;
+        gridTemplateActionStatus.textContent = message || '';
+        gridTemplateActionStatus.classList.toggle('is-error', Boolean(isError && message));
+    }
+
+    function syncGridTemplateActionState(tid) {
+        const hasTemplate = Boolean(tid);
+        if (gridOpenTemplateBtn) gridOpenTemplateBtn.disabled = !hasTemplate;
+        if (gridRefreshFieldsBtn) gridRefreshFieldsBtn.disabled = !hasTemplate;
+        setGridTemplateStatus('', false);
+    }
+
+    if (gridOpenTemplateBtn) {
+        gridOpenTemplateBtn.addEventListener('click', async () => {
+            const tid = gridSelect?.value;
+            if (!tid || gridOpenTemplateBtn.disabled) return;
+            gridOpenTemplateBtn.disabled = true;
+            setGridTemplateStatus('Opening...', false);
+            try {
+                const res = await fetch(`/receiving/templates/${tid}/open`, { method: 'POST' });
+                const data = await res.json().catch(() => ({}));
+                if (!res.ok) throw new Error(data.detail || 'Could not open template.');
+                setGridTemplateStatus('Opened in BarTender', false);
+            } catch (err) {
+                setGridTemplateStatus(err.message || 'Open failed', true);
+            } finally {
+                gridOpenTemplateBtn.disabled = !gridSelect?.value;
+            }
+        });
+    }
+
+    if (gridRefreshFieldsBtn) {
+        gridRefreshFieldsBtn.addEventListener('click', async () => {
+            const tid = gridSelect?.value;
+            if (!tid || gridRefreshFieldsBtn.disabled) return;
+            gridRefreshFieldsBtn.disabled = true;
+            gridRefreshFieldsBtn.textContent = 'Refreshing...';
+            setGridTemplateStatus('Extracting fields...', false);
+            try {
+                const res = await fetch(`/receiving/templates/${tid}/refresh-fields`, { method: 'POST' });
+                const data = await res.json().catch(() => ({}));
+                if (!res.ok) throw new Error(data.detail || 'Could not refresh fields.');
+                if (data.template && Array.isArray(window.templatesData)) {
+                    const idx = window.templatesData.findIndex(t => String(t.id) === String(tid));
+                    if (idx >= 0) {
+                        window.templatesData[idx] = { ...window.templatesData[idx], ...data.template };
+                    } else {
+                        window.templatesData.push(data.template);
+                    }
+                    if (data.template.code_target_length !== undefined) {
+                        window.codeTargetLength = data.template.code_target_length || 0;
+                    }
+                }
+                await gridSelect.dispatchEvent(new Event('change'));
+                setGridTemplateStatus('Refreshed', false);
+            } catch (err) {
+                setGridTemplateStatus(err.message || 'Refresh failed', true);
+            } finally {
+                gridRefreshFieldsBtn.textContent = 'Refresh Fields';
+                gridRefreshFieldsBtn.disabled = !gridSelect?.value;
+            }
+        });
+    }
     
     // Inject sleek grid cell styles
     if (!document.getElementById('sleek-grid-styles')) {
@@ -326,6 +394,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
     gridSelect.addEventListener('change', async (e) => {
         const tid = e.target.value;
+        syncGridTemplateActionState(tid);
         if (!tid) {
             localStorage.removeItem('grid_mode_template');
             window.codeTargetLength = 0;
@@ -404,6 +473,7 @@ document.addEventListener('DOMContentLoaded', () => {
     });
     
     // Load saved template on initial load
+    syncGridTemplateActionState(gridSelect.value);
     setTimeout(() => {
         const savedTemplate = localStorage.getItem('grid_mode_template');
         if (savedTemplate && gridSelect && Array.from(gridSelect.options).some(o => o.value === savedTemplate)) {

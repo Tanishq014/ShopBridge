@@ -6,6 +6,7 @@ from sqlalchemy.orm import Session
 
 from app.models import LabelVariant, PrintJob, TemplateMaster
 from app.services.barcode_service import (
+    _barcode_length,
     assign_barcode,
     barcode_exists,
     is_narrow_epl_template,
@@ -295,7 +296,7 @@ def process_new_stock_print(db: Session, data: PrintNewStockInput) -> PrintNewSt
             and len(normalize_barcode(requested_barcode)) > 7
         ):
             requested_barcode = ""
-            length_override = 6
+            length_override = _barcode_length(template)
         if (
             not data.manual_barcode_override
             and requested_barcode.strip()

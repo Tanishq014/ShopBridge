@@ -147,8 +147,41 @@
         setMenuVisible(false);
       });
 
-      // Global navigation shortcuts
+      // Global navigation & Ctrl+F search focus shortcuts
       document.addEventListener("keydown", event => {
+        if ((event.ctrlKey || event.metaKey) && !event.altKey && (event.key || "").toLowerCase() === "f") {
+          const openModal = Array.from(document.querySelectorAll("dialog")).some(d => d.open);
+          if (openModal) {
+            return;
+          }
+          if (typeof window.focusPosSearchAndSelect === "function") {
+            event.preventDefault();
+            event.stopPropagation();
+            window.focusPosSearchAndSelect();
+            return;
+          }
+          const selectors = [
+            "#posSearchInput",
+            "#receiving-search",
+            "#itemSearch",
+            "#item_search",
+            "#variantSearch",
+            "#phoneVariantSearch",
+            "[data-search-input]",
+          ];
+          const searchEl = selectors
+            .map(sel => document.querySelector(sel))
+            .find(el => el && !el.disabled && el.offsetParent !== null);
+          if (searchEl) {
+            event.preventDefault();
+            event.stopPropagation();
+            searchEl.focus({preventScroll: true});
+            if (typeof searchEl.select === "function") {
+              searchEl.select();
+            }
+            return;
+          }
+        }
         if (event.key === "F1") {
           event.preventDefault();
           window.location.href = "/new-stock";

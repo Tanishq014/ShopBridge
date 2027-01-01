@@ -12,6 +12,7 @@ from app.config import STATIC_DIR
 from app.db import init_db, SessionLocal
 from app.models import Sale
 from app.routes import families, pos, print_jobs, sales, scan, tally, templates as template_routes, variants, voice as voice_routes, workflow, receiving
+from app.services.backup_service import backup_manager
 
 
 @asynccontextmanager
@@ -49,7 +50,12 @@ async def lifespan(app: FastAPI):
         db.rollback()
     finally:
         db.close()
-    yield
+
+    backup_manager.start()
+    try:
+        yield
+    finally:
+        backup_manager.stop()
 
 
 app = FastAPI(title="ShopBridge", version="0.1.0", lifespan=lifespan)
@@ -85,12 +91,32 @@ def _is_pos_cart_mutation(path: str, method: str) -> bool:
     return False
 
 
+def _should_trigger_r2_backup(path: str, method: str, status_code: int) -> bool:
+    if status_code >= 400 or method.upper() not in {"POST", "PUT", "PATCH", "DELETE"}:
+        return False
+    if path.startswith("/settings/backup"):
+        return False
+    return (
+        path.startswith("/pos/checkout")
+        or path.startswith("/sales")
+        or path.startswith("/variants")
+        or path.startswith("/families")
+        or path.startswith("/receiving")
+        or path.startswith("/tally")
+        or path.startswith("/settings")
+    )
+
+
 @app.middleware("http")
 async def serialize_pos_cart_mutations(request, call_next):
     if _is_pos_cart_mutation(request.url.path, request.method):
         async with request.app.state.pos_cart_mutation_lock:
-            return await call_next(request)
-    return await call_next(request)
+            response = await call_next(request)
+    else:
+        response = await call_next(request)
+    if _should_trigger_r2_backup(request.url.path, request.method, response.status_code):
+        backup_manager.notify_dirty()
+    return response
 
 
 @app.get("/")

@@ -228,6 +228,22 @@
         </form>
       </div>
     </dialog>
+    <dialog id="tallyConfirmModal" class="pos-modal elegant-modal" aria-modal="true" aria-labelledby="tallyConfirmTitle">
+      <div class="pos-modal-content" style="max-width: 380px;">
+        <h2 class="elegant-modal-title" id="tallyConfirmTitle">Confirm?</h2>
+        <p id="tallyConfirmMessage" style="font-size: 14px; color: var(--text, #0f172a); margin: 0 0 18px 0; text-align: center;"></p>
+        <div class="pos-modal-actions action-grid" style="grid-template-columns: 1fr 1fr; gap: 10px;">
+          <button type="button" class="button action-btn primary" id="tallyConfirmYesBtn">
+            <span class="action-text" id="tallyConfirmYesText">Yes</span>
+            <kbd>Y / Enter</kbd>
+          </button>
+          <button type="button" class="button action-btn outline" id="tallyConfirmNoBtn">
+            <span class="action-text" id="tallyConfirmNoText">No</span>
+            <kbd>N / Esc</kbd>
+          </button>
+        </div>
+      </div>
+    </dialog>
     <dialog id="posAddTallyItemModal" class="pos-modal elegant-modal">
       <div class="pos-modal-content">
         <h2 style="margin-top: 0; font-size: 1.25rem;">Add Tally Item</h2>
@@ -314,10 +330,19 @@
       searchRequestId: 0,
       searchCatalog: null,
       searchCatalogPromise: null,
+      catalogVersion: null,
+      exactBarcodeMap: new Map(),
       lastAcceptedSearchInput: "",
+      lastSearchKeyTime: 0,
+      isSelectingSuggestion: false,
       cartEditActive: false,
       cartSyncEpoch: 0,
       barcodeQueueDepth: 0,
+      optimisticSeq: 0,
+      optimisticEntries: new Map(),
+      optimisticResolvedIds: new Map(),
+      isSilentCartPolling: false,
+      cartPollTimer: null,
       previewMode: false,
       previewSaleId: null,
       openedSaleMode: null,
@@ -404,7 +429,9 @@
         if (addRow) {
           addRow.scrollIntoView({block: "nearest", inline: "nearest"});
         }
-        searchInput.focus({preventScroll: true});
+        if (document.activeElement !== searchInput) {
+          searchInput.focus({preventScroll: true});
+        }
         if (selectText) {
           searchInput.select();
         } else if (typeof searchInput.setSelectionRange === "function") {
@@ -413,9 +440,14 @@
         }
         return document.activeElement === searchInput;
       };
+      if (document.activeElement !== searchInput) {
+        searchInput.focus({preventScroll: true});
+      }
       window.requestAnimationFrame(applyFocus);
       return applyFocus;
     }
+
+    window.focusPosSearchAndSelect = () => focusItemInput(true);
 
     function lineEditIsActive() {
       const active = document.activeElement;
@@ -519,18 +551,97 @@
       return true;
     }
 
-    function confirmLoadedSaleReplacement() {
+    let tallyConfirmActivePromise = null;
+
+    function askTallyConfirm(message, { title = "Confirm?", yesLabel = "Yes", noLabel = "No" } = {}) {
+      const modal = document.getElementById("tallyConfirmModal");
+      const titleEl = document.getElementById("tallyConfirmTitle");
+      const messageEl = document.getElementById("tallyConfirmMessage");
+      const yesBtn = document.getElementById("tallyConfirmYesBtn");
+      const noBtn = document.getElementById("tallyConfirmNoBtn");
+      const yesText = document.getElementById("tallyConfirmYesText");
+      const noText = document.getElementById("tallyConfirmNoText");
+      if (!modal || !yesBtn || !noBtn || typeof modal.showModal !== "function") {
+        return Promise.resolve(window.confirm(message));
+      }
+      if (tallyConfirmActivePromise) {
+        return Promise.resolve(false);
+      }
+
+      tallyConfirmActivePromise = new Promise(resolve => {
+        if (titleEl) titleEl.textContent = title;
+        if (messageEl) messageEl.textContent = message;
+        if (yesText) yesText.textContent = yesLabel;
+        if (noText) noText.textContent = noLabel;
+
+        let settled = false;
+        const finish = accepted => {
+          if (settled) return;
+          settled = true;
+          modal.removeEventListener("keydown", onKeydown);
+          modal.removeEventListener("cancel", onCancel);
+          modal.removeEventListener("close", onClose);
+          yesBtn.removeEventListener("click", onYes);
+          noBtn.removeEventListener("click", onNo);
+          if (modal.open) {
+            modal.close(accepted ? "yes" : "no");
+          }
+          tallyConfirmActivePromise = null;
+          resolve(Boolean(accepted));
+        };
+
+        const onYes = () => finish(true);
+        const onNo = () => finish(false);
+        const onCancel = event => {
+          event.preventDefault();
+          finish(false);
+        };
+        const onClose = () => finish(modal.returnValue === "yes");
+        const onKeydown = event => {
+          if (event.repeat) {
+            return;
+          }
+          const k = (event.key || "").toLowerCase();
+          if (k === "y") {
+            event.preventDefault();
+            event.stopPropagation();
+            finish(true);
+          } else if (k === "n" || event.key === "Escape") {
+            event.preventDefault();
+            event.stopPropagation();
+            finish(false);
+          } else if (event.key === "Enter") {
+            event.preventDefault();
+            event.stopPropagation();
+            finish(document.activeElement !== noBtn);
+          }
+        };
+
+        yesBtn.addEventListener("click", onYes);
+        noBtn.addEventListener("click", onNo);
+        modal.addEventListener("keydown", onKeydown);
+        modal.addEventListener("cancel", onCancel);
+        modal.addEventListener("close", onClose);
+
+        modal.returnValue = "";
+        modal.showModal();
+        yesBtn.focus({preventScroll: true});
+      });
+      return tallyConfirmActivePromise;
+    }
+
+    async function confirmLoadedSaleReplacement() {
       if (!state.previewMode || !state.loadedSaleDirty) {
         return true;
       }
-      return window.confirm("Discard changes to this opened bill and open another bill?");
+      return askTallyConfirm("Discard changes to this opened bill and open another bill?", { title: "Discard Bill Edits?" });
     }
 
     async function loadSaleForEdit(saleId, {skipDiscardConfirm = false} = {}) {
       if (!saleId) {
         return;
       }
-      if (!skipDiscardConfirm && !confirmLoadedSaleReplacement()) {
+      if (!skipDiscardConfirm && !await confirmLoadedSaleReplacement()) {
         focusSelectedCartItem(true);
         history.replaceState({}, document.title, window.location.pathname);
         return;
@@ -581,7 +692,7 @@
       if (!state.previewMode) {
         return true;
       }
-      if (!force && state.loadedSaleDirty && !window.confirm("Discard edits to this opened bill and return to the active bill?")) {
+      if (!force && state.loadedSaleDirty && !await askTallyConfirm("Discard edits to this opened bill and return to the active bill?", { title: "Discard Edits?" })) {
         return false;
       }
       const returnHeldCartId = state.returnHeldCartId;
@@ -732,23 +843,55 @@
       ].filter(Boolean).map(value => String(value).toLowerCase());
     }
 
-    async function ensureSearchCatalog() {
-      if (state.searchCatalog) {
-        return state.searchCatalog;
+    function rebuildCatalogIndex(items) {
+      const map = new Map();
+      const list = Array.isArray(items) ? items : [];
+      for (let i = 0; i < list.length; i += 1) {
+        const item = list[i];
+        const barcodeKey = String(item.barcode || "").trim().toUpperCase();
+        const barcodeUpper = normalizedBarcodeSearch(item.barcode || "");
+        item._barcodeKey = barcodeKey;
+        item._barcodeUpper = barcodeUpper;
+        item._isBarcodeItem = Boolean(barcodeKey);
+        item._searchValues = searchableValues(item);
+        item._searchBlob = item._searchValues.join(" ");
+        if (barcodeKey && !map.has(barcodeKey)) {
+          map.set(barcodeKey, item);
+        }
       }
+      for (let i = 0; i < list.length; i += 1) {
+        const item = list[i];
+        if (item._barcodeUpper && !map.has(item._barcodeUpper)) {
+          map.set(item._barcodeUpper, item);
+        }
+      }
+      state.exactBarcodeMap = map;
+      return list;
+    }
+
+    function refreshSearchCatalog() {
       if (!state.searchCatalogPromise) {
         state.searchCatalogPromise = fetch("/pos/search/catalog", {cache: "no-store"})
           .then(response => response.ok ? response.json() : Promise.reject(new Error("Could not load item list.")))
           .then(data => {
-            state.searchCatalog = data.items || [];
+            state.searchCatalog = rebuildCatalogIndex(data.items || []);
+            if (data.catalog_version) {
+              state.catalogVersion = data.catalog_version;
+            }
             return state.searchCatalog;
           })
-          .catch(error => {
+          .finally(() => {
             state.searchCatalogPromise = null;
-            throw error;
           });
       }
       return state.searchCatalogPromise;
+    }
+
+    async function ensureSearchCatalog() {
+      if (state.searchCatalog) {
+        return state.searchCatalog;
+      }
+      return refreshSearchCatalog();
     }
 
     function localSearchCatalog(term) {
@@ -758,46 +901,69 @@
       }
       const barcodeQuery = normalizedBarcodeSearch(term);
       const ranked = [];
-      state.searchCatalog.forEach((item, index) => {
-        const barcode = String(item.barcode || "").toUpperCase();
+      const catalog = state.searchCatalog;
+      for (let index = 0; index < catalog.length; index += 1) {
+        const item = catalog[index];
+        const barcode = item._barcodeUpper !== undefined ? item._barcodeUpper : String(item.barcode || "").toUpperCase();
         const exactBarcode = Boolean(barcodeQuery && barcode === barcodeQuery);
         const barcodeStarts = Boolean(barcodeQuery && barcode.startsWith(barcodeQuery));
         const barcodeContains = Boolean(barcodeQuery && barcodeQuery.length >= 3 && barcode.includes(barcodeQuery));
-        
-        const isBarcodeItem = Boolean(item.barcode && String(item.barcode).trim() !== "");
-        
-        const values = searchableValues(item);
-        const exactNameOrAlias = values.some(value => value === query);
-        const starts = values.some(value => value.startsWith(query));
-        const contains = query.length >= 2 && values.some(value => value.includes(query));
+
+        const isBarcodeItem = item._isBarcodeItem !== undefined
+          ? item._isBarcodeItem
+          : Boolean(item.barcode && String(item.barcode).trim() !== "");
 
         if (isBarcodeItem) {
           if (!exactBarcode && !barcodeStarts && !barcodeContains) {
-            return; // Skip barcode items if the barcode doesn't match
+            continue;
           }
-        } else {
-          if (!exactNameOrAlias && !starts && !contains) {
-            return; // Skip tally items if the name doesn't match
+          let rank = 7;
+          if (exactBarcode) rank = 1;
+          else if (barcodeStarts) rank = 5;
+          ranked.push({
+            item: {
+              ...item,
+              exact_barcode: exactBarcode,
+              exact_match: false,
+            },
+            rank,
+            index,
+          });
+          continue;
+        }
+
+        const values = item._searchValues || searchableValues(item);
+        const exactNameOrAlias = values.some(value => value === query);
+        const starts = values.some(value => value.startsWith(query));
+        const contains = query.length >= 2 && values.some(value => value.includes(query));
+        let tokenMatch = false;
+        if (!exactNameOrAlias && !starts && !contains && query.includes(" ")) {
+          const tokens = query.split(/\s+/).filter(Boolean);
+          if (tokens.length >= 2) {
+            const blob = item._searchBlob !== undefined ? item._searchBlob : values.join(" ");
+            tokenMatch = tokens.every(tok => blob.includes(tok));
           }
+        }
+
+        if (!exactNameOrAlias && !starts && !contains && !tokenMatch) {
+          continue;
         }
 
         let rank = 8;
         if (exactNameOrAlias) rank = 0;
-        else if (exactBarcode) rank = 1;
         else if (starts) rank = 2;
         else if (contains) rank = 3;
-        else if (barcodeStarts) rank = 5;
-        else if (barcodeContains) rank = 7;
+        else if (tokenMatch) rank = 4;
         ranked.push({
           item: {
             ...item,
-            exact_barcode: exactBarcode,
+            exact_barcode: false,
             exact_match: exactNameOrAlias,
           },
           rank,
           index,
         });
-      });
+      }
       return ranked
         .sort((a, b) => a.rank - b.rank || a.index - b.index)
         .slice(0, 20)
@@ -1357,6 +1523,10 @@
       if (!await saveFocusedLineInput()) {
         return;
       }
+      await barcodeQueue.catch(() => {});
+      if (!await waitForPendingLineSaves()) {
+        return;
+      }
       bumpCartSyncEpoch();
       try {
         const response = await fetch("/pos/cart/hold", {method: "POST"});
@@ -1446,7 +1616,7 @@
       }
 
       if (state.cart && String(state.cart.cart_id) === String(targetItem.id)) {
-        if (!window.confirm("Discard the currently open bill?")) {
+        if (!await askTallyConfirm("Discard the currently open bill?", { title: "Discard Bill?" })) {
           focusItemInput(false);
           return;
         }
@@ -1481,7 +1651,7 @@
         return;
       }
 
-      if (!window.confirm("Are you sure you want to discard this bill?")) {
+      if (!await askTallyConfirm("Discard this held bill?", { title: "Discard Held Bill?" })) {
         focusItemInput(false);
         return;
       }
@@ -1774,26 +1944,14 @@
           }
           const isCommand = "SAVE-PRINT".startsWith(term.toUpperCase()) || "*SAVE-PRINT*".startsWith(term.toUpperCase());
           if (isCommand) {
-             closeSuggestions(true);
-             return;
+            closeSuggestions(true);
+            return;
           }
           const results = localSearchCatalog(term);
           if (state.suggestionMode === "add" && results.length === 0) {
-            state.searchNotFoundTimer = window.setTimeout(() => {
-              if (requestId !== state.searchRequestId || currentSearchTerm() !== term || state.isSubmittingItem) {
-                return;
-              }
-              searchInput.value = state.lastAcceptedSearchInput || "";
-              setStatus("Item not found.", "error");
-              playBeep(false);
-              if (state.lastAcceptedSearchInput) {
-                state.suggestions = localSearchCatalog(state.lastAcceptedSearchInput);
-                state.suggestionIndex = -1;
-                renderSuggestions();
-              } else {
-                closeSuggestions(false);
-              }
-            }, 150);
+            state.suggestions = [];
+            state.suggestionIndex = -1;
+            renderSuggestions();
             return;
           }
           if (state.suggestionMode === "add") {
@@ -1806,58 +1964,63 @@
           closeSuggestions();
         }
       };
-      if (state.searchCatalog) {
+      const now = Date.now();
+      const sinceLastKey = now - (state.lastSearchKeyTime || 0);
+      state.lastSearchKeyTime = now;
+      if (state.searchCatalog && state.suggestionMode === "add" && sinceLastKey > 30) {
         await runSearch();
-      } else {
-        state.searchTimer = window.setTimeout(runSearch, 40);
+        return;
       }
+      const delay = state.suggestionMode === "edit" ? 20 : 40;
+      state.searchTimer = window.setTimeout(runSearch, delay);
     }
 
     async function selectSuggestion(index) {
-      if (index < 0 || index >= state.suggestions.length) return;
+      if (index < 0 || index >= state.suggestions.length || state.isSelectingSuggestion) return;
       const item = state.suggestions[index];
-      
-      // Block renderCart auto-restore so the cursor can snap correctly
+      state.isSelectingSuggestion = true;
       state.focusTransition = true;
-      
-      if (state.suggestionMode === "edit") {
-        const rowIndex = state.suggestionRowIndex;
-        const fieldName = state.suggestionField || "item";
-        const editItem = state.cart.items[rowIndex];
-        if (!item) {
-          state.focusTransition = false;
-          setStatus("Select a saved item.", "error");
-          if (editItem) {
-            focusCartField(rowIndex, fieldName, true, true);
+
+      try {
+        if (state.suggestionMode === "edit") {
+          const rowIndex = state.suggestionRowIndex;
+          const fieldName = state.suggestionField || "item";
+          const editItem = state.cart.items[rowIndex];
+          if (!item) {
+            setStatus("Select a saved item.", "error");
+            if (editItem) {
+              focusCartField(rowIndex, fieldName, true, true);
+            }
+            return;
+          }
+          if (!editItem) {
+            closeSuggestions();
+            return;
+          }
+          closeSuggestions(true);
+          const replaced = await replaceCartItem(editItem.id, item, "Line item replaced.");
+          if (replaced) {
+            const replacementId = (replaced.item && replaced.item.id) || replaced.merged_item_id || editItem.id;
+            focusNextBillingField(replacementId, "qty");
+          } else {
+            focusCartField(rowIndex, fieldName, true);
           }
           return;
         }
-        if (!editItem) {
-          closeSuggestions();
-          state.focusTransition = false;
+        closeSuggestions();
+        if (item.result_type === "tally_item") {
+          void addTallyItem(item.id, item);
           return;
         }
-        const replaced = await replaceCartItem(editItem.id, item, "Line item replaced.");
-        closeSuggestions(true);
-        state.focusTransition = false;
-        if (replaced) {
-          const replacementId = (replaced.item && replaced.item.id) || replaced.merged_item_id || editItem.id;
-          focusNextBillingField(replacementId, "qty");
-        } else {
-          focusCartField(rowIndex, fieldName, true);
-        }
-        return;
-      }
-      closeSuggestions();
-      if (item.result_type === "tally_item") {
-        await addTallyItem(item.id);
-        state.focusTransition = false;
-        return;
-      }
 
-      searchInput.value = item.barcode || "";
-      await addBarcode(item.barcode || "", !!item.missing_price, false, false, item.id);
-      state.focusTransition = false;
+        searchInput.value = item.barcode || "";
+        void addBarcode(item.barcode || "", !!item.missing_price, false, false, item.id, item);
+      } finally {
+        state.isSelectingSuggestion = false;
+        window.requestAnimationFrame(() => {
+          state.focusTransition = false;
+        });
+      }
     }
 
     function renderCart(cart) {
@@ -1938,7 +2101,8 @@
       }
 
       if (canPatchInPlace) {
-        items.forEach((item, index) => {
+        const rowFragment = document.createDocumentFragment();
+      items.forEach((item, index) => {
           const row = existingRows[index];
           row.className = `pos-billing-row${index === state.selectedIndex ? " selected" : ""}${item.missing_price ? " warn" : ""}${String(item.id) === String(state.highlightItemId) ? " just-added" : ""}`;
           row.dataset.cartRowIndex = index;
@@ -2044,6 +2208,7 @@
         return;
       }
 
+      const rowFragment = document.createDocumentFragment();
       items.forEach((item, index) => {
         const row = document.createElement("tr");
         row.className = `pos-billing-row${index === state.selectedIndex ? " selected" : ""}${item.missing_price ? " warn" : ""}${String(item.id) === String(state.highlightItemId) ? " just-added" : ""}`;
@@ -2130,8 +2295,9 @@
         amount.textContent = item.missing_price ? "" : money(item.amount);
 
         row.append(no, itemCell, barcode, qty, mrp, rate, amount);
-        cartRows.appendChild(row);
+        rowFragment.appendChild(row);
       });
+      cartRows.appendChild(rowFragment);
 
       if (restoreItemId && restoreField && !state.focusTransition) {
         const rowIndex = rowIndexForCartItemId(restoreItemId);
@@ -2321,8 +2487,237 @@
       row.classList.toggle("warn", Boolean(item.missing_price));
     }
 
+    function isOptimisticId(itemId) {
+      return String(itemId || "").startsWith("opt-");
+    }
+
+    function resolveCartItemId(itemId) {
+      const key = String(itemId || "");
+      if (!key.startsWith("opt-")) {
+        return itemId;
+      }
+      return state.optimisticResolvedIds.get(key) || itemId;
+    }
+
+    async function waitForOptimisticRealId(itemId) {
+      const resolved = resolveCartItemId(itemId);
+      if (!isOptimisticId(resolved)) {
+        return resolved;
+      }
+      const entry = state.optimisticEntries.get(String(resolved));
+      if (!entry || !entry.readyPromise) {
+        return null;
+      }
+      return entry.readyPromise;
+    }
+
+    function markOptimisticFieldDirty(itemId, fieldName) {
+      const entry = state.optimisticEntries.get(String(itemId));
+      if (entry && entry.dirtyFields) {
+        entry.dirtyFields.add(fieldName);
+      }
+    }
+
+    function createOptimisticEntry(catalogItem = null) {
+      const tempId = `opt-${++state.optimisticSeq}`;
+      let resolveReady = null;
+      const readyPromise = new Promise(resolve => {
+        resolveReady = resolve;
+      });
+      const entry = {
+        tempId,
+        realId: null,
+        catalogItem,
+        dirtyFields: new Set(),
+        readyPromise,
+        resolveReady,
+      };
+      state.optimisticEntries.set(tempId, entry);
+      return entry;
+    }
+
+    function buildOptimisticCartItem(tempId, catalogItem, sourceType) {
+      const label = previewItemLabel(catalogItem || {}) || (sourceType === "tally_item" ? "Tally item" : (catalogItem && catalogItem.barcode) || "");
+      const mrp = catalogItem && catalogItem.mrp ? String(catalogItem.mrp) : "";
+      const sellingPrice = catalogItem && catalogItem.selling_price ? String(catalogItem.selling_price) : "";
+      const numericPrice = Number.parseFloat(sellingPrice);
+      const hasRate = Number.isFinite(numericPrice) && numericPrice >= 0 && sellingPrice !== "";
+      return {
+        id: tempId,
+        variant_id: sourceType === "barcode" && catalogItem ? catalogItem.id : null,
+        barcode: sourceType === "barcode" && catalogItem ? (catalogItem.barcode || "") : "",
+        billing_item: label,
+        sticker_name: (catalogItem && catalogItem.sticker_name) || "",
+        item_name: (catalogItem && (catalogItem.item_name || catalogItem.name)) || label,
+        article_no: (catalogItem && catalogItem.article_no) || "",
+        brand: (catalogItem && catalogItem.brand) || "",
+        category: (catalogItem && catalogItem.category) || "",
+        family_name: (catalogItem && (catalogItem.family_name || catalogItem.item_name)) || label,
+        tally_stock_item_name: (catalogItem && (catalogItem.tally_stock_item_name || catalogItem.name)) || "",
+        template_name: "",
+        mrp,
+        selling_price: sellingPrice,
+        coded_price: (catalogItem && catalogItem.coded_price) || "",
+        qty: 1,
+        amount: hasRate ? numericPrice.toFixed(2) : "",
+        missing_price: !hasRate,
+        source_type: sourceType,
+        is_manual_line: false,
+        is_optimistic: true,
+      };
+    }
+
+    function replaceCartItemIdInDom(oldId, newId) {
+      const oldStr = String(oldId);
+      const newStr = String(newId);
+      const row = cartRows.querySelector(`tr[data-item-id="${oldStr}"]`);
+      if (row) {
+        row.dataset.itemId = newStr;
+        row.querySelectorAll("[data-cart-item-id]").forEach(el => {
+          el.dataset.cartItemId = newStr;
+        });
+        row.querySelectorAll("[data-cart-qty-input]").forEach(el => {
+          el.dataset.cartQtyInput = newStr;
+        });
+      }
+      if (String(state.highlightItemId) === oldStr) {
+        state.highlightItemId = newId;
+      }
+      if (state.lastLineEdit && String(state.lastLineEdit.itemId) === oldStr) {
+        state.lastLineEdit.itemId = newStr;
+      }
+      if (state.skipNextChangeSaveFor && String(state.skipNextChangeSaveFor.itemId) === oldStr) {
+        state.skipNextChangeSaveFor.itemId = newStr;
+      }
+    }
+
+    function findCartItemIndexById(itemId) {
+      const target = String(resolveCartItemId(itemId));
+      return (state.cart.items || []).findIndex(row => String(row.id) === target || String(row.id) === String(itemId));
+    }
+
+    function promoteOptimisticItem(entry, serverItem, serverCart) {
+      const tempId = entry.tempId;
+      const realId = serverItem.id;
+      entry.realId = realId;
+      state.optimisticResolvedIds.set(tempId, realId);
+      state.optimisticEntries.delete(tempId);
+
+      const items = state.cart && Array.isArray(state.cart.items) ? state.cart.items : [];
+      const rowIndex = items.findIndex(row => String(row.id) === tempId);
+      if (rowIndex >= 0) {
+        const localRow = items[rowIndex];
+        localRow.id = realId;
+        localRow.is_optimistic = false;
+        localRow.variant_id = serverItem.variant_id;
+        localRow.barcode = serverItem.barcode;
+        localRow.billing_item = serverItem.billing_item;
+        localRow.sticker_name = serverItem.sticker_name;
+        localRow.item_name = serverItem.item_name;
+        localRow.family_name = serverItem.family_name;
+        localRow.tally_stock_item_name = serverItem.tally_stock_item_name;
+        localRow.template_name = serverItem.template_name;
+        localRow.coded_price = serverItem.coded_price;
+        localRow.source_type = serverItem.source_type;
+        if (!entry.dirtyFields.has("qty") && state.barcodeQueueDepth <= 1) {
+          localRow.qty = serverItem.qty;
+        }
+        if (!entry.dirtyFields.has("mrp")) {
+          localRow.mrp = serverItem.mrp;
+        }
+        if (!entry.dirtyFields.has("rate")) {
+          localRow.selling_price = serverItem.selling_price;
+          localRow.missing_price = serverItem.missing_price;
+        }
+        replaceCartItemIdInDom(tempId, realId);
+      }
+
+      if (serverCart) {
+        state.cart.cart_id = serverCart.cart_id;
+        state.cart.status = serverCart.status;
+        state.cart.cart_mode = serverCart.cart_mode;
+        state.cart.source_sale_id = serverCart.source_sale_id;
+      }
+
+      entry.resolveReady(realId);
+
+      const hasMorePending = state.barcodeQueueDepth > 1 || state.optimisticEntries.size > 0 || state.pendingLineSaves.size > 0;
+      if (serverCart && !hasMorePending && entry.dirtyFields.size === 0) {
+        renderCart(serverCart);
+      } else {
+        recalculateOptimisticCart();
+        updateOptimisticRow(realId);
+      }
+    }
+
+    function rollbackOptimisticEntry(entry) {
+      if (!entry) return;
+      const tempId = entry.tempId;
+      state.optimisticEntries.delete(tempId);
+      entry.resolveReady(null);
+      if (state.cart && Array.isArray(state.cart.items)) {
+        const idx = state.cart.items.findIndex(row => String(row.id) === tempId);
+        if (idx >= 0) {
+          state.cart.items.splice(idx, 1);
+          recalculateOptimisticCart();
+          renderCart(state.cart);
+        }
+      }
+    }
+
+    function applyOptimisticBarcodeHit(catalogItem) {
+      if (!catalogItem) return null;
+      if (!state.cart) state.cart = {items: [], count: 0, total: "0.00"};
+      if (!Array.isArray(state.cart.items)) state.cart.items = [];
+
+      const existing = state.cart.items.find(
+        row => Number(row.qty) > 0 && (
+          (catalogItem.id && String(row.variant_id) === String(catalogItem.id)) ||
+          (catalogItem.barcode && String(row.barcode || "").trim().toUpperCase() === String(catalogItem.barcode).trim().toUpperCase())
+        )
+      );
+      if (existing) {
+        const prevQty = existing.qty || 0;
+        existing.qty = prevQty + 1;
+        state.highlightItemId = existing.id;
+        recalculateOptimisticCart();
+        updateOptimisticRow(existing.id);
+        const qtyInput = inputForCartItemField(existing.id, "qty");
+        if (qtyInput && document.activeElement !== qtyInput) {
+          qtyInput.value = existing.qty;
+        }
+        return { mode: "increment", targetId: existing.id, prevQty };
+      }
+
+      const entry = createOptimisticEntry(catalogItem);
+      const optItem = buildOptimisticCartItem(entry.tempId, catalogItem, "barcode");
+      state.cart.items.push(optItem);
+      state.highlightItemId = entry.tempId;
+      recalculateOptimisticCart();
+      renderCart(state.cart);
+      return { mode: "create", entry };
+    }
+
+    function applyOptimisticTallyAdd(tallyItem) {
+      if (!tallyItem) return null;
+      if (!state.cart) state.cart = {items: [], count: 0, total: "0.00"};
+      if (!Array.isArray(state.cart.items)) state.cart.items = [];
+
+      const entry = createOptimisticEntry(tallyItem);
+      const optItem = buildOptimisticCartItem(entry.tempId, tallyItem, "tally_item");
+      state.cart.items.push(optItem);
+      state.highlightItemId = entry.tempId;
+      recalculateOptimisticCart();
+      renderCart(state.cart);
+      selectCartItemById(entry.tempId);
+      focusNextBillingField(entry.tempId, "qty");
+      return entry;
+    }
+
     function applyOptimisticCartField(itemId, fieldName, values) {
-      const rowIndex = rowIndexForCartItemId(itemId);
+      markOptimisticFieldDirty(itemId, fieldName);
+      const resolvedId = resolveCartItemId(itemId);
+      const rowIndex = findCartItemIndexById(resolvedId);
       const item = rowIndex >= 0 ? cartItemAt(rowIndex) : null;
       if (!item) {
         return;
@@ -2346,12 +2741,8 @@
         }
       }
 
-      if (cart && cart.version) {
-        lastCartSyncVersion = cart.version;
-      }
-
       recalculateOptimisticCart();
-      updateOptimisticRow(itemId);
+      updateOptimisticRow(item.id);
     }
 
     function cartStructureMatches(cart) {
@@ -2466,12 +2857,17 @@
 
     function persistOptimisticCartField(itemId, fieldName, values, successMessage) {
       bumpCartSyncEpoch();
+      markOptimisticFieldDirty(itemId, fieldName);
       const key = lineSaveKey(itemId, fieldName);
       const previousSave = state.pendingLineSaves.get(key) || Promise.resolve(true);
       let savePromise;
       savePromise = previousSave.catch(() => false).then(async () => {
+        const targetId = await waitForOptimisticRealId(itemId);
+        if (!targetId) {
+          return false;
+        }
         try {
-          const response = await fetch(`/pos/cart/items/${itemId}/update`, {
+          const response = await fetch(`/pos/cart/items/${targetId}/update`, {
             method: "POST",
             headers: {"Content-Type": "application/json"},
             body: JSON.stringify(values),
@@ -2483,10 +2879,10 @@
           if (state.pendingLineSaves.get(key) !== savePromise) {
             return true;
           }
-          const responseMatchesCurrentCart = await syncOptimisticCartResponse(cart, itemId, fieldName);
+          const responseMatchesCurrentCart = await syncOptimisticCartResponse(cart, targetId, fieldName);
           if (responseMatchesCurrentCart) {
             markLoadedSaleDirty();
-            resetSavedActiveEditState(itemId, fieldName, values);
+            resetSavedActiveEditState(targetId, fieldName, values);
             setStatus(successMessage || "Line updated.", "success");
           }
           return true;
@@ -2496,7 +2892,7 @@
           }
           await reloadCartAfterLineSaveFailure(
             error.message || "Cart update failed.",
-            itemId,
+            targetId,
             fieldName,
           );
           return false;
@@ -2628,7 +3024,7 @@
         input.select();
       }
       if (fieldName === "item") {
-        if (state.skipItemSearchOnce && (!input.value || !input.value.trim())) {
+        if (state.skipItemSearchOnce) {
           state.skipItemSearchOnce = false;
           closeSuggestions();
         } else if (!state.isGridNavigating) {
@@ -2838,6 +3234,11 @@
       }
 
       if (event.key === "Enter") {
+        if (event.repeat) {
+          event.preventDefault();
+          event.stopPropagation();
+          return;
+        }
         event.preventDefault();
         event.stopPropagation();
         const itemId = input.dataset.cartItemId;
@@ -3005,6 +3406,7 @@
         state.isCartActionPending ||
         state.isSubmittingItem ||
         state.barcodeQueueDepth > 0 ||
+        state.optimisticEntries.size > 0 ||
         lineEditIsActive() ||
         !searchPanel.hidden ||
         state.focusTransition
@@ -3012,8 +3414,11 @@
     }
 
     async function loadCart(silent = false) {
-      if (silent && !canRunSilentCartSync()) {
+      if (silent && (!canRunSilentCartSync() || state.isSilentCartPolling)) {
         return;
+      }
+      if (silent) {
+        state.isSilentCartPolling = true;
       }
       const startEpoch = state.cartSyncEpoch;
       try {
@@ -3026,6 +3431,14 @@
             }
             if (vResp.ok) {
               const vData = await vResp.json();
+              if (vData.catalog_version) {
+                if (!state.catalogVersion) {
+                  state.catalogVersion = vData.catalog_version;
+                } else if (vData.catalog_version !== state.catalogVersion) {
+                  state.catalogVersion = vData.catalog_version;
+                  refreshSearchCatalog().catch(() => {});
+                }
+              }
               if (lastCartSyncVersion && vData.version === lastCartSyncVersion) {
                 return;
               }
@@ -3056,6 +3469,10 @@
         if (!silent) {
           setStatus(error.message || "Could not load cart.", "error");
         }
+      } finally {
+        if (silent) {
+          state.isSilentCartPolling = false;
+        }
       }
     }
 
@@ -3063,6 +3480,7 @@
       if (state.isCartActionPending) {
         return false;
       }
+      await barcodeQueue.catch(() => {});
       if (!await waitForPendingLineSaves()) {
         return false;
       }
@@ -3135,6 +3553,10 @@
     }
 
     async function replaceCartItem(itemId, selectedItem, successMessage = "Line replaced.") {
+      const targetId = await waitForOptimisticRealId(itemId);
+      if (!targetId) {
+        return false;
+      }
       if (!await waitForPendingLineSaves()) {
         return false;
       }
@@ -3148,7 +3570,7 @@
           result_type: selectedItem.result_type,
           id: selectedItem.id,
         };
-        const response = await fetch(`/pos/cart/items/${itemId}/replace`, {
+        const response = await fetch(`/pos/cart/items/${targetId}/replace`, {
           method: "POST",
           headers: {"Content-Type": "application/json"},
           body: JSON.stringify(payload),
@@ -3177,10 +3599,24 @@
       return null;
     }
 
-    async function waitForPendingLineSaves() {
+    async function waitForPendingLineSaves({ excludeIds = null } = {}) {
       while (state.pendingLineSaves.size > 0) {
-        const pendingSaves = Array.from(state.pendingLineSaves.values());
-        const results = await Promise.all(pendingSaves);
+        const excluded = excludeIds instanceof Set ? excludeIds : new Set(excludeIds || []);
+        const pendingEntries = Array.from(state.pendingLineSaves.entries()).filter(([key]) => {
+          const itemPart = String(key).split(":", 1)[0];
+          if (excluded.has(itemPart)) {
+            return false;
+          }
+          // Any unresolved opt-* entry in optimisticEntries might be waiting behind the current queue task.
+          if (excluded.size > 0 && state.optimisticEntries.has(itemPart)) {
+            return false;
+          }
+          return true;
+        });
+        if (!pendingEntries.length) {
+          return true;
+        }
+        const results = await Promise.all(pendingEntries.map(([, promise]) => promise));
         if (!results.every(Boolean)) {
           return false;
         }
@@ -3256,18 +3692,36 @@
       return true;
     }
 
-    async function addTallyItem(tallyItemId) {
+    async function addTallyItem(tallyItemId, catalogItem = null) {
       if (!tallyItemId) {
         setStatus("Tally item was not found.", "error");
         focusItemInput(false);
         return;
       }
+      const resolvedCatalogItem = catalogItem || (
+        state.searchCatalog
+          ? state.searchCatalog.find(c => c.result_type === "tally_item" && String(c.id || c.tally_item_id) === String(tallyItemId))
+          : null
+      );
+
+      let optimisticEntry = null;
+      if (resolvedCatalogItem && confirmLoadedSaleEdit()) {
+        searchInput.value = "";
+        state.lastAcceptedSearchInput = "";
+        closeSuggestions(false);
+        optimisticEntry = applyOptimisticTallyAdd(resolvedCatalogItem);
+        markLoadedSaleDirty();
+        setStatus(`Added: ${previewItemLabel(resolvedCatalogItem) || "Tally item"} - enter qty/rate`, "success");
+      }
+
       state.barcodeQueueDepth += 1;
       const task = async () => {
-        if (!await waitForPendingLineSaves()) {
+        const excludeSet = optimisticEntry ? new Set([optimisticEntry.tempId]) : null;
+        if (!await waitForPendingLineSaves({ excludeIds: excludeSet })) {
+          rollbackOptimisticEntry(optimisticEntry);
           return;
         }
-        if (!confirmLoadedSaleEdit()) {
+        if (!optimisticEntry && !confirmLoadedSaleEdit()) {
           focusSelectedCartItem(true);
           return;
         }
@@ -3278,21 +3732,31 @@
           if (!response.ok) {
             throw new Error(data.message || "Could not add Tally item.");
           }
-          state.highlightItemId = data.item && data.item.id;
-          renderCart(data.cart);
-          selectCartItemById(data.item && data.item.id);
-          markLoadedSaleDirty();
-          searchInput.value = "";
-          closeSuggestions(false);
-          setStatus(`Added: ${data.item.billing_item || data.item.item_name || "Tally item"} - enter rate`, "success");
-          focusNextBillingField(data.item && data.item.id, "qty");
+          if (optimisticEntry && data.item) {
+            promoteOptimisticItem(optimisticEntry, data.item, data.cart);
+            markLoadedSaleDirty();
+            setStatus(`Added: ${data.item.billing_item || data.item.item_name || "Tally item"} - enter rate`, "success");
+          } else {
+            state.highlightItemId = data.item && data.item.id;
+            renderCart(data.cart);
+            selectCartItemById(data.item && data.item.id);
+            markLoadedSaleDirty();
+            searchInput.value = "";
+            closeSuggestions(false);
+            setStatus(`Added: ${data.item.billing_item || data.item.item_name || "Tally item"} - enter rate`, "success");
+            focusNextBillingField(data.item && data.item.id, "qty");
+          }
         } catch (error) {
+          rollbackOptimisticEntry(optimisticEntry);
           setStatus(error.message || "Could not add Tally item.", "error");
           playBeep(false);
           focusItemInput(false);
         }
       };
-      barcodeQueue = barcodeQueue.then(task).catch(e => console.error("Tally add error:", e)).finally(() => {
+      barcodeQueue = barcodeQueue.then(task).catch(e => {
+        rollbackOptimisticEntry(optimisticEntry);
+        console.error("Tally add error:", e);
+      }).finally(() => {
         state.barcodeQueueDepth = Math.max(0, state.barcodeQueueDepth - 1);
       });
       await barcodeQueue;
@@ -3300,11 +3764,50 @@
 
     let barcodeQueue = Promise.resolve();
 
-    async function addBarcode(barcode, allowMissingPrice = true, playAudio = true, keepFocus = false, variantId = null) {
+    async function addBarcode(barcode, allowMissingPrice = true, playAudio = true, keepFocus = false, variantId = null, catalogItem = null) {
+      const clean = (barcode || "").trim();
+      const resolvedCatalogItem = catalogItem || (
+        clean && clean !== "SAVE-PRINT" && clean !== "*SAVE-PRINT*" && state.exactBarcodeMap
+          ? state.exactBarcodeMap.get(clean.toUpperCase())
+          : null
+      );
+
+      let optimisticOp = null;
+      if (resolvedCatalogItem && (allowMissingPrice || !resolvedCatalogItem.missing_price) && confirmLoadedSaleEdit()) {
+        optimisticOp = applyOptimisticBarcodeHit(resolvedCatalogItem);
+        if (searchInput.value.trim().toUpperCase() === clean.toUpperCase()) {
+          searchInput.value = "";
+          state.lastAcceptedSearchInput = "";
+        }
+        markLoadedSaleDirty();
+        const label = previewItemLabel(resolvedCatalogItem) || clean;
+        if (optimisticOp && optimisticOp.mode === "increment") {
+          const updatedRow = (state.cart.items || []).find(r => String(r.id) === String(optimisticOp.targetId));
+          const updatedQty = updatedRow ? updatedRow.qty : (optimisticOp.prevQty + 1);
+          setStatus(`Updated Qty to ${updatedQty} for: ${label} - ${money(resolvedCatalogItem.selling_price)}`, "success");
+        } else {
+          setStatus(`Added: ${label} - ${money(resolvedCatalogItem.selling_price)}`, "success");
+        }
+        if (playAudio) {
+          playBeep(true);
+        }
+        if (keepFocus) {
+          focusItemInput(false);
+        } else if (optimisticOp) {
+          const focusId = optimisticOp.mode === "create" ? optimisticOp.entry.tempId : optimisticOp.targetId;
+          focusNextBillingField(focusId);
+        }
+      }
+
       state.barcodeQueueDepth += 1;
       const task = barcodeQueue
-        .then(() => _addBarcodeCore(barcode, allowMissingPrice, playAudio, keepFocus, variantId))
-        .catch(e => console.error("Barcode queue error:", e))
+        .then(() => _addBarcodeCore(barcode, allowMissingPrice, playAudio, keepFocus, variantId, optimisticOp))
+        .catch(e => {
+          if (optimisticOp && optimisticOp.mode === "create") {
+            rollbackOptimisticEntry(optimisticOp.entry);
+          }
+          console.error("Barcode queue error:", e);
+        })
         .finally(() => {
           state.barcodeQueueDepth = Math.max(0, state.barcodeQueueDepth - 1);
         });
@@ -3312,20 +3815,31 @@
       return task;
     }
 
-    async function _addBarcodeCore(barcode, allowMissingPrice = true, playAudio = true, keepFocus = false, variantId = null) {
+    function looksLikeBarcodeToken(value) {
+      const trimmed = String(value || "").trim();
+      return trimmed.length >= 3 && !/\s/.test(trimmed) && /^[A-Za-z0-9_.\-\/]+$/.test(trimmed);
+    }
+
+    async function _addBarcodeCore(barcode, allowMissingPrice = true, playAudio = true, keepFocus = false, variantId = null, optimisticOp = null) {
       const clean = (barcode || "").trim();
+      const optimisticEntry = optimisticOp && optimisticOp.mode === "create" ? optimisticOp.entry : null;
+      const excludeSet = optimisticEntry ? new Set([optimisticEntry.tempId]) : null;
       
       if (clean === "*SAVE-PRINT*" || clean === "SAVE-PRINT") {
         const hasItems = state.cart && state.cart.items && state.cart.items.length > 0;
         if (!hasItems) {
-          searchInput.value = "";
+          if (searchInput.value.trim().toUpperCase() === clean.toUpperCase()) {
+            searchInput.value = "";
+          }
           setStatus("No active bill to save.", "info");
           focusItemInput(false);
           return;
         }
         if (!await saveFocusedLineInput()) return;
         
-        searchInput.value = "";
+        if (searchInput.value.trim().toUpperCase() === clean.toUpperCase()) {
+          searchInput.value = "";
+        }
         focusItemInput(false);
         
         await checkoutNow({
@@ -3337,14 +3851,16 @@
       }
       
       if (!clean && !variantId) {
+        rollbackOptimisticEntry(optimisticEntry);
         setStatus("Type or scan an item first.", "error");
         focusItemInput(false);
         return;
       }
-      if (!await waitForPendingLineSaves()) {
+      if (!await waitForPendingLineSaves({ excludeIds: excludeSet })) {
+        rollbackOptimisticEntry(optimisticEntry);
         return;
       }
-      if (!confirmLoadedSaleEdit()) {
+      if (!optimisticOp && !confirmLoadedSaleEdit()) {
         focusSelectedCartItem(true);
         return;
       }
@@ -3357,32 +3873,82 @@
         });
         const data = await response.json();
         if (!response.ok) {
+          if (optimisticEntry) {
+            rollbackOptimisticEntry(optimisticEntry);
+          } else if (optimisticOp && optimisticOp.mode === "increment") {
+            await reloadCurrentCartFromBackend().catch(() => {});
+          }
           if (response.status === 404) {
-            await searchItems(clean);
-            setStatus("Item not found.", "error");
+            if (!searchInput.value.trim() && clean) {
+              try {
+                await ensureSearchCatalog();
+                const fallbackMatches = localSearchCatalog(clean);
+                if (fallbackMatches.length > 0 && !searchInput.value.trim()) {
+                  searchInput.value = clean;
+                  state.lastAcceptedSearchInput = clean;
+                  state.suggestions = fallbackMatches;
+                  state.suggestionIndex = -1;
+                  state.suggestionMode = "add";
+                  renderSuggestions();
+                  setStatus("Select a matching saved barcode/Tally item.", "info");
+                  playBeep(false);
+                  focusItemInput(false);
+                  return;
+                }
+              } catch (e) {
+                // ignore catalog fallback error and show not found
+              }
+            }
+            setStatus(clean ? `Item not found: ${clean}` : "Item not found.", "error");
             playBeep(false);
-            focusItemInput(true);
+            if (!searchInput.value.trim() && clean) {
+              searchInput.value = clean;
+              focusItemInput(true);
+            } else {
+              focusItemInput(false);
+            }
             return;
           }
           throw new Error(data.message || "Could not add item.");
         }
-        state.highlightItemId = data.item && data.item.id;
-        renderCart(data.cart);
-        selectCartItemById(data.item && data.item.id);
+        const wasKnownBarcode = clean && state.exactBarcodeMap && state.exactBarcodeMap.has(clean.toUpperCase());
+        if (!wasKnownBarcode && clean) {
+          refreshSearchCatalog().catch(() => {});
+        }
+        if (optimisticEntry && data.item) {
+          promoteOptimisticItem(optimisticEntry, data.item, data.cart);
+        } else {
+          const canReconcileNow = state.barcodeQueueDepth <= 1 && state.optimisticEntries.size === 0 && state.pendingLineSaves.size === 0;
+          if (canReconcileNow) {
+            state.highlightItemId = data.item && data.item.id;
+            renderCart(data.cart);
+            selectCartItemById(data.item && data.item.id);
+          }
+        }
         markLoadedSaleDirty();
-        searchInput.value = "";
-        closeSuggestions(false);
+        if (searchInput.value.trim().toUpperCase() === clean.toUpperCase()) {
+          searchInput.value = "";
+          state.lastAcceptedSearchInput = "";
+        }
+        closeSuggestions(true);
         const actionText = data.status === "updated" ? `Updated Qty to ${data.item.qty} for:` : "Added:";
         setStatus(`${actionText} ${data.item.billing_item || data.item.item_name || clean} - ${money(data.item.selling_price)}`, "success");
-        if (playAudio) {
-          playBeep(true);
-        }
-        if (keepFocus) {
-          focusItemInput(false);
-        } else {
-          focusNextBillingField(data.item && data.item.id);
+        if (!optimisticOp) {
+          if (playAudio) {
+            playBeep(true);
+          }
+          if (keepFocus) {
+            focusItemInput(false);
+          } else {
+            focusNextBillingField(data.item && data.item.id);
+          }
         }
       } catch (error) {
+        if (optimisticEntry) {
+          rollbackOptimisticEntry(optimisticEntry);
+        } else if (optimisticOp && optimisticOp.mode === "increment") {
+          await reloadCurrentCartFromBackend().catch(() => {});
+        }
         setStatus(error.message || "Could not add item.", "error");
         playBeep(false);
         focusItemInput(false);
@@ -3394,60 +3960,124 @@
       state.isSubmittingItem = true;
       window.clearTimeout(state.searchTimer);
       window.clearTimeout(state.searchNotFoundTimer);
+      state.searchRequestId += 1;
       try {
         const typedValue = searchInput.value.trim();
-      
-      if (typedValue.toUpperCase() === "SAVE-PRINT" || typedValue.toUpperCase() === "*SAVE-PRINT*") {
-        searchInput.value = "";
-        await addBarcode(typedValue, true, true, true);
-        return;
-      }
-      
-      if (typedValue) {
+        if (!typedValue) {
+          return;
+        }
+
+        const upperTyped = typedValue.toUpperCase();
+        if (upperTyped === "SAVE-PRINT" || upperTyped === "*SAVE-PRINT*") {
+          searchInput.value = "";
+          state.lastAcceptedSearchInput = "";
+          closeSuggestions(false);
+          void addBarcode(typedValue, true, true, true);
+          return;
+        }
+
+        if (!searchPanel.hidden && suggestionOptionCount() && state.suggestionIndex >= 0) {
+          await selectSuggestion(state.suggestionIndex);
+          return;
+        }
+
+        const exactBarcodeHit = state.exactBarcodeMap && state.exactBarcodeMap.get(upperTyped);
+        if (exactBarcodeHit) {
+          searchInput.value = "";
+          state.lastAcceptedSearchInput = "";
+          closeSuggestions(false);
+          void addBarcode(exactBarcodeHit.barcode, true, true, true, exactBarcodeHit.id, exactBarcodeHit);
+          return;
+        }
+
+        const isBarcodeCandidate = looksLikeBarcodeToken(typedValue);
+        if (!state.searchCatalog && isBarcodeCandidate) {
+          searchInput.value = "";
+          state.lastAcceptedSearchInput = "";
+          closeSuggestions(false);
+          setStatus(`Scanning ${typedValue}...`, "info");
+          void addBarcode(typedValue, true, true, true);
+          return;
+        }
+
         try {
           await ensureSearchCatalog();
         } catch (error) {
+          if (isBarcodeCandidate) {
+            searchInput.value = "";
+            state.lastAcceptedSearchInput = "";
+            closeSuggestions(false);
+            setStatus(`Scanning ${typedValue}...`, "info");
+            void addBarcode(typedValue, true, true, true);
+            return;
+          }
           setStatus(error.message || "Could not load item list.", "error");
           playBeep(false);
           return;
         }
-        const liveResults = localSearchCatalog(typedValue);
+
+        let liveResults = localSearchCatalog(typedValue);
+        const exactMatch = liveResults.find(item => (
+          item.exact_barcode || (item.result_type === "tally_item" && item.exact_match)
+        ));
+        if (exactMatch) {
+          searchInput.value = "";
+          state.lastAcceptedSearchInput = "";
+          closeSuggestions(false);
+          if (exactMatch.result_type === "barcode") {
+            void addBarcode(exactMatch.barcode, true, true, true, exactMatch.id, exactMatch);
+          } else {
+            void addTallyItem(exactMatch.id || exactMatch.tally_item_id, exactMatch);
+          }
+          return;
+        }
+
+        if (liveResults.length === 1) {
+          const soleMatch = liveResults[0];
+          if (soleMatch.result_type === "tally_item" || !isBarcodeCandidate) {
+            searchInput.value = "";
+            state.lastAcceptedSearchInput = "";
+            closeSuggestions(false);
+            if (soleMatch.result_type === "barcode") {
+              void addBarcode(soleMatch.barcode, true, true, true, soleMatch.id, soleMatch);
+            } else {
+              void addTallyItem(soleMatch.id || soleMatch.tally_item_id, soleMatch);
+            }
+            return;
+          }
+        }
+
+        if (isBarcodeCandidate && !liveResults.length) {
+          searchInput.value = "";
+          state.lastAcceptedSearchInput = "";
+          closeSuggestions(false);
+          setStatus(`Checking ${typedValue}...`, "info");
+          void addBarcode(typedValue, true, true, true);
+          return;
+        }
+
+        if (!liveResults.length) {
+          try {
+            await refreshSearchCatalog();
+            liveResults = localSearchCatalog(typedValue);
+          } catch (e) {
+            // ignore refresh error
+          }
+        }
+
         if (!liveResults.length) {
           setStatus("Item not found.", "error");
           playBeep(false);
           focusItemInput(true);
           return;
         }
-        if (state.suggestionMode === "add" && (searchPanel.hidden || currentSearchTerm() !== typedValue || !suggestionOptionCount())) {
-          state.suggestions = liveResults;
-          state.suggestionIndex = -1;
-          renderSuggestions();
-        }
-      }
-      if (!searchPanel.hidden && suggestionOptionCount()) {
-        const typed = searchInput.value.trim().toLowerCase();
-        const exactMatch = state.suggestions.find(item => (
-          item.exact_barcode || (item.result_type === "tally_item" && item.exact_match)
-        ));
 
-        if (state.suggestionIndex === -1) {
-          if (exactMatch) {
-            if (exactMatch.result_type === "barcode") {
-              await addBarcode(exactMatch.barcode, true, true, true);
-            } else {
-              await addTallyItem(exactMatch.id || exactMatch.tally_item_id);
-            }
-            return;
-          }
-        } else {
-          await selectSuggestion(state.suggestionIndex);
-          return;
-        }
+        state.suggestions = liveResults;
+        state.suggestionIndex = -1;
+        state.suggestionMode = "add";
+        renderSuggestions();
         setStatus("Select a matching saved barcode/Tally item.", "info");
         playBeep(false);
-        return;
-      }
-      await addBarcode(searchInput.value, true, true, true);
       } finally {
         state.isSubmittingItem = false;
       }
@@ -3460,20 +4090,24 @@
         focusItemInput(false);
         return;
       }
+      const targetId = await waitForOptimisticRealId(item.id);
+      if (!targetId) {
+        return;
+      }
       if (delta > 0) {
-        await postCartAction(`/pos/cart/items/${item.id}/increase`, "Quantity increased.");
+        await postCartAction(`/pos/cart/items/${targetId}/increase`, "Quantity increased.");
         return;
       }
       if (item.qty === 1) {
-        const remove = window.confirm("Quantity is 1. Remove this item from the bill?");
+        const remove = await askTallyConfirm("Quantity is 1. Remove this item from the bill?", { title: "Remove Line?" });
         if (remove) {
-          await postCartAction(`/pos/cart/items/${item.id}/remove`, "Item removed.");
+          await postCartAction(`/pos/cart/items/${targetId}/remove`, "Item removed.");
         } else {
           focusItemInput(false);
         }
         return;
       }
-      await postCartAction(`/pos/cart/items/${item.id}/decrease`, "Quantity decreased.");
+      await postCartAction(`/pos/cart/items/${targetId}/decrease`, "Quantity decreased.");
     }
 
     async function removeSelectedItem() {
@@ -3483,11 +4117,15 @@
         focusItemInput(false);
         return;
       }
-      if (!window.confirm(`Remove ${item.billing_item || item.item_name || item.barcode} from bill?`)) {
+      const targetId = await waitForOptimisticRealId(item.id);
+      if (!targetId) {
+        return;
+      }
+      if (!await askTallyConfirm(`Remove ${item.billing_item || item.item_name || item.barcode} from bill?`, { title: "Remove Item?" })) {
         focusItemInput(false);
         return;
       }
-      await postCartAction(`/pos/cart/items/${item.id}/remove`, "Item removed.");
+      await postCartAction(`/pos/cart/items/${targetId}/remove`, "Item removed.");
     }
 
     function canCheckoutCurrentCart() {
@@ -3542,13 +4180,17 @@
       if (!await saveFocusedLineInput()) {
         return false;
       }
+      await barcodeQueue.catch(() => {});
+      if (!await waitForPendingLineSaves()) {
+        return false;
+      }
       if (!canCheckoutCurrentCart()) {
         return false;
       }
       if (state.previewMode && !skipConfirm) {
         const billLabel = state.loadedSaleBillNumber || `#${state.previewSaleId}`;
         const msg = `Save changes to original bill ${billLabel}? This will update the existing bill.`;
-        const confirmed = window.confirm(msg);
+        const confirmed = await askTallyConfirm(msg, { title: "Accept Bill Changes?" });
         if (!confirmed) {
           focusSelectedCartItem(true);
           return false;
@@ -3651,6 +4293,10 @@
     }
 
     searchInput.addEventListener("focus", () => {
+      if (state.suggestionMode === "edit") {
+        closeSuggestions(true);
+        resetActiveEditState();
+      }
       state.selectedIndex = -1;
       cartRows.querySelectorAll(".pos-billing-row").forEach(row => {
         row.classList.remove("selected");
@@ -3660,9 +4306,9 @@
     });
 
     searchInput.addEventListener("input", () => {
-      if (searchInput.value) {
+      if (searchInput.value && state.heldSelectionActive) {
         state.heldSelectionActive = false;
-        renderBillNavItems();
+        updateBillNavSelectionDom();
       }
       searchItems(searchInput.value);
     });
@@ -3679,6 +4325,11 @@
         }
       }
       if (event.key === "Enter") {
+        if (event.repeat) {
+          event.preventDefault();
+          event.stopPropagation();
+          return;
+        }
         event.preventDefault();
         event.stopPropagation();
 
@@ -3778,7 +4429,7 @@
         focusItemInput(false);
         return;
       }
-      if (window.confirm("Clear the full bill?")) {
+      if (await askTallyConfirm("Clear the full bill?", { title: "Clear Bill?" })) {
         const wasEdit = state.cart && (state.cart.cart_mode === "sale_edit" || state.cart.cart_mode === "sale_copy");
         const cleared = await postCartAction("/pos/cart/clear", "Bill cleared.");
         if (!cleared) {
@@ -4052,18 +4703,33 @@
     let globalScannerLastTime = 0;
 
     document.addEventListener("keydown", async event => {
-      if (event.ctrlKey || event.metaKey || event.altKey) {
+      if (event.repeat || event.ctrlKey || event.metaKey || event.altKey) {
+        if (!event.repeat) globalScannerBuffer = "";
+        return;
+      }
+
+      const anyDialogOpen = Array.from(document.querySelectorAll("dialog")).some(d => d.open);
+      if (anyDialogOpen) {
         globalScannerBuffer = "";
         return;
       }
-      
+
+      const active = document.activeElement;
+      const activeTag = active && active.tagName ? active.tagName : "";
+      const isLineInput = Boolean(active && active.classList && active.classList.contains("pos-line-input"));
+      const isSearchInput = active === searchInput;
+      if (!isSearchInput && !isLineInput && ["INPUT", "TEXTAREA", "SELECT"].includes(activeTag)) {
+        globalScannerBuffer = "";
+        return;
+      }
+
       const now = Date.now();
-      if (now - globalScannerLastTime > 200) {
+      if (now - globalScannerLastTime > 60) {
         globalScannerBuffer = "";
       }
       globalScannerLastTime = now;
 
-      if (event.key.length === 1) {
+      if (event.key.length === 1 && !/\s/.test(event.key)) {
         globalScannerBuffer += event.key;
         if (globalScannerBuffer.length > 30) globalScannerBuffer = globalScannerBuffer.slice(-30);
       } else if (event.key === "Enter") {
@@ -4071,10 +4737,8 @@
         globalScannerBuffer = "";
         
         const isCommand = checkBuffer.endsWith("SAVE-PRINT") || checkBuffer.endsWith("*SAVE-PRINT*");
-        const active = document.activeElement;
-        const isSearchInput = active === searchInput;
         const isLineItemInput = Boolean(active && active.classList && active.classList.contains("pos-item-input"));
-        const isFastScan = checkBuffer.length >= 5; 
+        const isFastScan = checkBuffer.length >= 5 && !(isLineItemInput && !searchPanel.hidden);
 
         if (isCommand || (isFastScan && !isSearchInput)) {
           event.preventDefault();
@@ -4086,21 +4750,21 @@
           }
 
           if (active) {
-            if (active.tagName === "INPUT" || active.tagName === "TEXTAREA") {
+            if (active === searchInput) {
+              active.value = "";
+            } else if (active.tagName === "INPUT" || active.tagName === "TEXTAREA") {
                if (typeof active.value === "string" && active.value.toUpperCase().endsWith(checkBuffer)) {
                   active.value = active.value.slice(0, -checkBuffer.length);
                   active.dispatchEvent(new Event("input", { bubbles: true }));
                }
             }
-            if (active === searchInput) {
-              active.value = "";
-            } else if (!lineItemId) {
+            if (active !== searchInput && !lineItemId) {
               active.blur();
             }
           }
           
           if (isCommand) {
-            await addBarcode("SAVE-PRINT", true, true, true);
+            void addBarcode("SAVE-PRINT", true, true, true);
           } else if (lineItemId) {
             closeSuggestions(true);
             resetActiveEditState();
@@ -4113,7 +4777,7 @@
             }
           } else {
             searchInput.value = "";
-            await addBarcode(checkBuffer, true, true, true);
+            void addBarcode(checkBuffer, true, true, true);
           }
           return;
         }
@@ -4357,9 +5021,7 @@
           addTallyModal?.close();
           setStatus("Tally Item added successfully.", "success");
           form.reset();
-          state.searchCatalog = null;
-          state.searchCatalogPromise = null;
-          ensureSearchCatalog();
+          refreshSearchCatalog().catch(() => {});
           focusItemInput(false);
         }
       } catch (err) {
@@ -4399,6 +5061,22 @@
       }
     });
 
-    window.setInterval(() => loadCart(true), 1000);
+    function scheduleCartPoll(delayMs = 1000) {
+      window.clearTimeout(state.cartPollTimer);
+      state.cartPollTimer = window.setTimeout(async () => {
+        if (!document.hidden) {
+          await loadCart(true);
+        }
+        scheduleCartPoll(1000);
+      }, delayMs);
+    }
+
+    document.addEventListener("visibilitychange", () => {
+      if (!document.hidden) {
+        loadCart(true).finally(() => scheduleCartPoll(1000));
+      }
+    });
+
+    scheduleCartPoll(1000);
   </script>
 {% endblock %}

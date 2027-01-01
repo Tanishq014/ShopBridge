@@ -36,8 +36,8 @@ body {
 
 /* Header & Progress */
 .workspace-header {
-  padding: 0.35rem 0.5rem;
-  background: rgba(255, 255, 255, 0.85);
+  padding: 0.55rem 0.85rem;
+  background: rgba(255, 255, 255, 0.92);
   backdrop-filter: blur(20px);
   -webkit-backdrop-filter: blur(20px);
   position: sticky;
@@ -48,6 +48,88 @@ body {
   gap: 0.5rem;
   border-bottom: 1px solid var(--border-color);
   transition: margin-top 0.3s cubic-bezier(0.1, 0.7, 0.1, 1);
+}
+
+.workspace-header-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 0.45rem 0.65rem;
+}
+
+.workspace-header-left {
+  display: flex;
+  align-items: center;
+  gap: 0.55rem;
+  min-height: 34px;
+  flex-shrink: 0;
+}
+
+.workspace-supplier-title {
+  font-size: 1rem;
+  margin: 0;
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+}
+
+.workspace-supplier-name {
+  max-width: 200px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.workspace-icon-btn {
+  cursor: pointer;
+  padding: 0 3px;
+  line-height: 1;
+}
+.workspace-icon-btn.info {
+  color: var(--accent-blue);
+  font-size: 1.05rem;
+}
+.workspace-icon-btn.muted {
+  color: var(--text-muted);
+  font-size: 0.95rem;
+}
+
+.workspace-header-right {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.55rem 0.75rem;
+}
+
+.workspace-primary-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.45rem;
+}
+
+.workspace-start-form {
+  margin: 0;
+  display: inline-flex;
+}
+
+.button.workspace-bar-btn {
+  width: auto;
+  min-height: 34px;
+  height: 34px;
+  padding: 0 0.68rem;
+  font-size: 0.8rem;
+  line-height: 1;
+  border-radius: 7px;
+  white-space: nowrap;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.3rem;
+  margin: 0;
 }
 
 .workspace-progress-bar {
@@ -71,23 +153,24 @@ body {
 }
 .back-link {
   text-decoration: none;
-  font-size: 1.5rem;
+  font-size: 1.2rem;
   color: var(--accent-blue);
   width: 32px;
   height: 32px;
-  display: flex;
+  display: inline-flex;
   align-items: center;
   justify-content: center;
   border-radius: 50%;
   background: rgba(0,122,255,0.1);
   transition: background 0.2s;
+  flex-shrink: 0;
 }
 .back-link:active {
   background: rgba(0,122,255,0.2);
 }
 .workspace-title h2 {
   margin: 0;
-  font-size: 1.25rem;
+  font-size: 1.1rem;
   font-weight: 700;
   letter-spacing: -0.02em;
 }
@@ -98,10 +181,11 @@ body {
   font-weight: 500;
 }
 .workspace-progress-text {
-  margin-left: auto;
+  margin-left: 0.25rem;
   font-weight: 600;
-  font-size: 1rem;
+  font-size: 0.95rem;
   color: var(--text-muted);
+  white-space: nowrap;
 }
 .workspace-progress-text span#progress-verified {
   color: var(--accent-green);
@@ -114,11 +198,12 @@ body {
 }
 .workspace-search input {
   width: 100%;
-  height: 30px;
-  padding: 0.2rem 0.6rem;
-  background: rgba(118, 118, 128, 0.12);
+  height: 34px;
+  min-height: 34px;
+  padding: 0.2rem 0.75rem;
+  background: rgba(118, 118, 128, 0.1);
   border: 1px solid var(--border-color);
-  border-radius: 6px;
+  border-radius: 7px;
   font-size: 0.85rem;
   box-sizing: border-box;
   outline: none;
@@ -133,10 +218,10 @@ body {
 
 @media (min-width: 768px) {
   .workspace-search {
-    flex: 1;
-    max-width: 320px;
-    min-width: 180px;
-    margin: 0 0.5rem;
+    flex: 1 1 160px;
+    max-width: 240px;
+    min-width: 150px;
+    margin: 0;
     order: 2;
   }
   .workspace-header-left {
@@ -159,12 +244,20 @@ body {
   box-shadow: 0 2px 4px rgba(0, 0, 0, 0.04);
 }
 
-/* Filters */
+/* Filters & Subbar */
+.workspace-subbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem 0.75rem;
+  flex-wrap: wrap;
+}
+
 .workspace-filters {
   display: flex;
-  gap: 0.5rem;
+  gap: 0.45rem;
   overflow-x: auto;
-  padding: 0.25rem 0;
+  padding: 0.1rem 0;
   -ms-overflow-style: none;
   scrollbar-width: none;
 }
@@ -172,11 +265,108 @@ body {
 
 .grid-mode-toggle {
   display: none !important;
+  align-items: center;
+  gap: 0.55rem;
+  padding-left: 0.55rem;
+  border-left: 1px solid var(--border-color);
 }
 @media (min-width: 768px) {
   .grid-mode-toggle {
     display: flex !important;
   }
+}
+
+.grid-topdown-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  cursor: pointer;
+  margin: 0;
+  padding-right: 0.55rem;
+  border-right: 1px solid var(--border-color);
+  height: 34px;
+  white-space: nowrap;
+  flex-shrink: 0;
+  font-size: 0.78rem;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+.grid-topdown-toggle input {
+  margin: 0;
+  accent-color: var(--accent-blue);
+}
+
+.grid-mode-label {
+  font-size: 0.8rem;
+  font-weight: 600;
+  color: var(--text-muted);
+  white-space: nowrap;
+  height: 34px;
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+}
+
+select.grid-template-select,
+.form-input.grid-template-select {
+  width: 206px;
+  max-width: 220px;
+  height: 34px;
+  min-height: 34px;
+  font-size: 0.8rem;
+  padding: 0 26px 0 9px;
+  border-radius: 7px;
+  border: 1px solid var(--border-color);
+  background: var(--card-bg);
+  font-weight: 600;
+  margin: 0;
+  box-sizing: border-box;
+  flex-shrink: 0;
+}
+
+.grid-template-actions {
+  display: none;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+  flex-shrink: 0;
+}
+@media (min-width: 768px) {
+  .grid-template-actions {
+    display: flex;
+  }
+}
+
+.button.grid-template-btn {
+  width: auto;
+  height: 28px;
+  min-height: 28px;
+  padding: 0 11px;
+  font-size: 0.76rem;
+  line-height: 1;
+  white-space: nowrap;
+  border-radius: 6px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  margin: 0;
+  flex-shrink: 0;
+}
+
+.grid-template-action-status {
+  font-size: 0.74rem;
+  line-height: 1.2;
+  color: var(--text-muted);
+  max-width: 280px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.grid-template-action-status:empty {
+  display: none;
+}
+.grid-template-action-status.is-error {
+  color: var(--accent-red);
 }
 
 

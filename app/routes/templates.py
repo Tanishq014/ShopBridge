@@ -13,6 +13,7 @@ from sqlalchemy.orm import Session
 from app.config import BARTENDER_TEMPLATES_DIR, PREVIEWS_DIR, TEMPLATES_DIR
 from app.db import get_db
 from app.models import TemplateMaster, ProductFamily, LabelVariant, PrintJob, ReceivingItem
+from app.services.barcode_service import _barcode_length
 from app.services.bartender_activex_service import (
     BarTenderActiveXError,
     export_print_preview_to_image,
@@ -165,6 +166,14 @@ def _path_mtime(value: str) -> str | None:
         return None
 
 
+def _row_barcode_info(template: TemplateMaster) -> str:
+    length = _barcode_length(template)
+    sample = (template.barcode_sample_value or "").strip()
+    if sample:
+        return f"Barcode: {length} chars (sample: {sample})"
+    return f"Barcode: {length} chars (default)"
+
+
 @router.get("/", response_class=HTMLResponse)
 def list_templates(
     request: Request,
@@ -196,6 +205,7 @@ def list_templates(
     row_field_maps = {row.id: _field_badges(row.required_fields) for row in template_rows}
     row_default_maps = {row.id: _row_field_default_badges(row) for row in template_rows}
     row_status = {row.id: _template_status(row) for row in template_rows}
+    row_barcode_info = {row.id: _row_barcode_info(row) for row in template_rows}
     row_preview_urls = {row.id: cached_template_preview_url(row) for row in template_rows}
     folder_options = folder_template_options()
     selected_template_path = template.bartender_file_path if template else ""
@@ -225,6 +235,7 @@ def list_templates(
             "row_field_maps": row_field_maps,
             "row_default_maps": row_default_maps,
             "row_status": row_status,
+            "row_barcode_info": row_barcode_info,
             "row_preview_urls": row_preview_urls,
             "template_path_exists": template_path_exists,
             "ready_count": sum(1 for row in template_rows if _template_status(row)["label"] == "ready"),
@@ -333,7 +344,8 @@ def extract_template_fields(
         )
 
     try:
-        field_defaults = extract_named_substring_values(template.bartender_file_path)
+        from app.services.workflow.template_field_service import extract_and_save_template_fields
+        extracted = extract_and_save_template_fields(db, template)
     except BarTenderActiveXError as exc:
         query = {"extract_error": str(exc)}
         if return_to == "edit":
@@ -343,17 +355,7 @@ def extract_template_fields(
             status_code=303,
         )
 
-    fields = list(field_defaults)
-    barcode_sample = field_defaults.get("barcode", "").strip()
-    default_values = {field: value for field, value in field_defaults.items() if field != "barcode"}
-    template.required_fields = format_required_fields(fields)
-    template.default_field_values = format_field_defaults(default_values) or None
-    template.barcode_sample_value = barcode_sample or None
-    template.fields_extracted_file_mtime = template_file_mtime(template)
-    db.add(template)
-    db.commit()
-    db.refresh(template)
-    extracted = ", ".join(fields)
+    fields = [f.strip() for f in extracted.split(",") if f.strip()]
     query = {"extracted": extracted}
     preview_error = _refresh_cached_preview_error(template)
     if preview_error:

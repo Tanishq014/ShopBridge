@@ -5,6 +5,7 @@ from app.services.template_filters import register_template_filters
 from app.config import TEMPLATES_DIR
 from datetime import datetime, timezone
 from decimal import Decimal
+from pathlib import Path
 from typing import List
 import json
 import shutil
@@ -372,6 +373,7 @@ def receiving_workspace(session_id: int, request: Request, db: Session = Depends
     item_dicts = [ReceivingItemRead.model_validate(item).model_dump(mode="json") for item in items]
     
     from app.models import TemplateMaster
+    from app.services.barcode_service import _barcode_length
     from app.services.workflow.template_field_service import parse_field_defaults
     templates_list = db.execute(select(TemplateMaster).where(TemplateMaster.active_status == True)).scalars().all()
     templates_json = []
@@ -382,7 +384,13 @@ def receiving_workspace(session_id: int, request: Request, db: Session = Depends
             c = defaults.get("coded_price") or defaults.get("code") or defaults.get("price_code") or ""
             if c:
                 code_len = len(str(c))
-        templates_json.append({"id": t.id, "name": t.template_name, "code_target_length": code_len})
+        templates_json.append({
+            "id": t.id,
+            "name": t.template_name,
+            "code_target_length": code_len,
+            "barcode_length": _barcode_length(t),
+            "barcode_sample_value": t.barcode_sample_value or "",
+        })
 
     from app.services.settings_service import get_price_code_settings, get_pricing_settings
     price_code_settings = get_price_code_settings()
@@ -667,4 +675,63 @@ def derive_selling_endpoint(item_id: int, mrp: Decimal, discount_percent: Decima
     selling = mrp * (Decimal("1") - discount_percent / Decimal("100"))
     selling = _apply_rounding(selling, settings.mrp_rounding, settings.mrp_truncate_decimal)
     return {"selling_price": selling}
+
+
+@router.post("/templates/{template_id}/open")
+def open_receiving_template(template_id: int, db: Session = Depends(get_db)):
+    from app.models import TemplateMaster
+    from app.services.template_folder_service import template_path_exists
+
+    template = db.get(TemplateMaster, template_id)
+    if not template:
+        raise HTTPException(status_code=404, detail="Template was not found.")
+    if not template_path_exists(template):
+        raise HTTPException(status_code=400, detail="Template file path is missing or invalid.")
+    try:
+        os.startfile(str(Path(template.bartender_file_path).expanduser()))  # type: ignore[attr-defined]
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Could not open template: {exc}") from exc
+    return {"ok": True, "message": f"Opened {template.template_name} in BarTender."}
+
+
+@router.post("/templates/{template_id}/refresh-fields")
+def refresh_receiving_template_fields(template_id: int, db: Session = Depends(get_db)):
+    from app.models import TemplateMaster
+    from app.services.barcode_service import _barcode_length
+    from app.services.bartender_activex_service import BarTenderActiveXError
+    from app.services.template_folder_service import template_path_exists
+    from app.services.workflow.template_field_service import (
+        extract_and_save_template_fields,
+        parse_field_defaults,
+    )
+
+    template = db.get(TemplateMaster, template_id)
+    if not template:
+        raise HTTPException(status_code=404, detail="Template was not found.")
+    if not template_path_exists(template):
+        raise HTTPException(status_code=400, detail="Template file path is missing or invalid.")
+    try:
+        extracted = extract_and_save_template_fields(db, template)
+    except BarTenderActiveXError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    code_len = 0
+    if template.default_field_values:
+        defaults = parse_field_defaults(template.default_field_values)
+        c = defaults.get("coded_price") or defaults.get("code") or defaults.get("price_code") or ""
+        if c:
+            code_len = len(str(c))
+    barcode_len = _barcode_length(template)
+    return {
+        "ok": True,
+        "extracted": extracted,
+        "message": f"Refreshed ({barcode_len}-digit barcode)",
+        "template": {
+            "id": template.id,
+            "name": template.template_name,
+            "code_target_length": code_len,
+            "barcode_length": barcode_len,
+            "barcode_sample_value": template.barcode_sample_value or "",
+        },
+    }
 

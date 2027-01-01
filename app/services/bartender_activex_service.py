@@ -174,6 +174,7 @@ def _terminate_bartend_processes() -> None:
 
 def _reset_bartender_engine(bt_app: Any, constants: Any) -> None:
     _OPEN_FORMAT_MTIMES.clear()
+    _DIRTY_PRINT_FORMATS.clear()
     _quit_without_saving(bt_app, constants)
     _terminate_bartend_processes()
 
@@ -339,6 +340,7 @@ def _message_variant_detail(messages: Any) -> str:
 
 _TEMPLATE_FIELD_CACHE: dict[str, list[str]] = {}
 _OPEN_FORMAT_MTIMES: dict[str, int] = {}
+_DIRTY_PRINT_FORMATS: set[str] = set()
 
 
 def _normalized_format_path(path: Path | str) -> str:
@@ -516,8 +518,16 @@ def _values_for_actual_template_fields(bt_format: Any, values: dict[str, str], t
 
 def extract_named_substring_values(template_path: str) -> dict[str, str]:
     path = _validate_template_path(template_path)
+    _TEMPLATE_FIELD_CACHE.pop(str(path), None)
+    norm_path = _normalized_format_path(path)
 
     def _run(bt_app: Any, constants: Any) -> dict[str, str]:
+        if norm_path in _DIRTY_PRINT_FORMATS:
+            raise BarTenderActiveXError(
+                f"Reloading '{path.name}' cleanly from disk to read default template values.",
+                retryable=True,
+            )
+
         def _extract(bt_format: Any) -> dict[str, str]:
             try:
                 raw_fields = bt_format.NamedSubStrings.GetAll(",", ":")
@@ -559,6 +569,7 @@ def print_with_named_substrings(
             _ensure_windows_printer_ready(bt_format)
             for field_name, field_value in clean_values.items():
                 try:
+                    _DIRTY_PRINT_FORMATS.add(_normalized_format_path(path))
                     bt_format.SetNamedSubStringValue(field_name, field_value)
                 except Exception as exc:
                     raise BarTenderActiveXError(
@@ -634,6 +645,7 @@ def export_print_preview_to_image(
             clean_values = _values_for_actual_template_fields(bt_format, values, str(path))
             for field_name, field_value in clean_values.items():
                 try:
+                    _DIRTY_PRINT_FORMATS.add(_normalized_format_path(path))
                     bt_format.SetNamedSubStringValue(field_name, field_value)
                 except Exception as exc:
                     raise BarTenderActiveXError(

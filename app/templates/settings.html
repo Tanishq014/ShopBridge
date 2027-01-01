@@ -487,4 +487,83 @@
       syncState();
     })();
   </script>
+
+  <section class="panel setup-panel" id="r2BackupSection">
+    <div class="section-line">
+      <h2>Cloudflare R2 Online Database Backup</h2>
+      <span class="badge {{ 'ok' if backup_status and backup_status.configured and backup_status.enabled else 'warn' }}">
+        {% if backup_status and backup_status.configured and backup_status.enabled %}
+          {{ backup_status.last_status or 'active' }}
+        {% elif backup_status and backup_status.configured %}
+          paused
+        {% else %}
+          not configured
+        {% endif %}
+      </span>
+    </div>
+    <p class="muted">
+      Automatic verified SQLite hot backups (WAL-safe) run at startup, 30s after bills/changes, and every {{ backup_status.interval_minutes if backup_status else 15 }} minutes directly to Cloudflare R2 (no local backup clutter).
+    </p>
+    {% if backup_status %}
+      <div class="form-grid two" style="margin-top: 0.75rem;">
+        <div><strong>Bucket / Prefix:</strong> <code>{{ backup_status.bucket or '-' }}/{{ backup_status.prefix or '-' }}</code></div>
+        <div><strong>Last Uploaded (UTC):</strong> <span>{{ backup_status.last_uploaded_at or 'Waiting for first sync' }}</span></div>
+        <div><strong>Latest Key:</strong> <code>{{ backup_status.last_key or '-' }}</code></div>
+        <div><strong>Retention:</strong> Keep latest {{ backup_status.retention_count }} snapshots</div>
+      </div>
+      {% if backup_status.last_error %}
+        <div class="error" style="margin-top: 0.75rem;">Last backup notice: {{ backup_status.last_error }}</div>
+      {% endif %}
+    {% endif %}
+    <div class="form-actions" style="margin-top: 1rem; display: flex; gap: 0.75rem; flex-wrap: wrap;">
+      <form method="post" action="/settings/backup/now">
+        <button class="button primary" type="submit">Backup to R2 Now</button>
+      </form>
+      <a class="button outline" href="/settings/backup/download">Download Verified Backup (.zip)</a>
+      <button class="button" type="button" id="loadR2SnapshotsBtn">List R2 Snapshots</button>
+    </div>
+    <div id="r2SnapshotsContainer" hidden style="margin-top: 1rem;"></div>
+  </section>
+  <script>
+    (() => {
+      const btn = document.getElementById("loadR2SnapshotsBtn");
+      const container = document.getElementById("r2SnapshotsContainer");
+      if (!btn || !container) return;
+      btn.addEventListener("click", async () => {
+        btn.disabled = true;
+        btn.textContent = "Loading...";
+        container.hidden = false;
+        container.textContent = "Fetching remote snapshots from Cloudflare R2...";
+        try {
+          const resp = await fetch("/settings/backup/status?include_remote=1", {cache: "no-store"});
+          const data = await resp.json();
+          if (data.remote_list_error) {
+            container.textContent = "Error: " + data.remote_list_error;
+            return;
+          }
+          const items = data.remote_backups || [];
+          if (!items.length) {
+            container.textContent = "No R2 backup snapshots uploaded yet.";
+            return;
+          }
+          const list = document.createElement("ul");
+          list.style.margin = "0";
+          list.style.paddingLeft = "1.2rem";
+          items.forEach(entry => {
+            const li = document.createElement("li");
+            const kb = (Number(entry.size || 0) / 1024).toFixed(1);
+            li.textContent = `${entry.key} (${kb} KB) - ${entry.last_modified}`;
+            list.appendChild(li);
+          });
+          container.innerHTML = "";
+          container.appendChild(list);
+        } catch (err) {
+          container.textContent = "Could not fetch R2 snapshots.";
+        } finally {
+          btn.disabled = false;
+          btn.textContent = "List R2 Snapshots";
+        }
+      });
+    })();
+  </script>
 {% endblock %}

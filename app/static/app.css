@@ -3910,3 +3910,19 @@ body.pos-page .pos-item-cell span.return-badge { display: inline-block; margin-l
   min-height: 32px;
   padding: 4px 10px;
 }
+
+/* Crisp Tally-style zero-transition overrides scoped to POS counter */
+body.pos-page .pos-billing-row.just-added td {
+  animation: none;
+  background-color: #eef5ff;
+}
+body.pos-page .action-btn,
+body.pos-page .pos-line-input,
+body.pos-page .pos-held-row,
+body.pos-page .pos-suggestion,
+body.pos-page .button {
+  transition: none;
+}
+body.pos-page .elegant-modal::backdrop {
+  backdrop-filter: none;
+}

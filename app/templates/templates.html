@@ -58,6 +58,7 @@
               <td>
                 <span class="badge {{ row_status[row.id].kind }}">{{ row_status[row.id].label }}</span>
                 <div class="muted-text">{{ row_status[row.id].detail }}</div>
+                <div class="muted-text">{{ row_barcode_info[row.id] }}</div>
                 {% if row_status[row.id].label == "changed" %}
                   <div class="error compact-message">Template file changed. Re-extract fields.</div>
                 {% endif %}

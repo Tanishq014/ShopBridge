@@ -173,6 +173,10 @@ def _cleanup_old_held_carts(db: Session) -> None:
 def _cart_items(db: Session, cart: PosCart) -> list[PosCartItem]:
     return db.execute(
         select(PosCartItem)
+        .options(
+            selectinload(PosCartItem.variant).joinedload(LabelVariant.family),
+            selectinload(PosCartItem.variant).joinedload(LabelVariant.template),
+        )
         .where(PosCartItem.cart_id == cart.id)
         .order_by(PosCartItem.id)
     ).scalars().all()
@@ -207,18 +211,47 @@ def _park_active_cart(db: Session, *, discard_empty: bool = True) -> PosCart | N
     return None
 
 
-def _held_cart_payload(db: Session, cart: PosCart) -> dict[str, object]:
-    payload = _cart_payload(db, cart)
+def _cart_summary_stats(db: Session, cart_ids: list[int]) -> dict[int, tuple[int, int, Decimal]]:
+    """Return {cart_id: (line_count, positive_qty_count, total_amount)} in one query."""
+    stats: dict[int, list[object]] = {cid: [0, 0, Decimal("0")] for cid in cart_ids}
+    if not cart_ids:
+        return {}
+    rows = db.execute(
+        select(
+            PosCartItem.cart_id,
+            PosCartItem.qty,
+            PosCartItem.rate_snapshot,
+            PosCartItem.unit_price,
+        ).where(PosCartItem.cart_id.in_(cart_ids))
+    ).all()
+    for cart_id, qty, rate_snapshot, unit_price in rows:
+        entry = stats[cart_id]
+        entry[0] += 1
+        qty_val = qty or 0
+        if qty_val > 0:
+            entry[1] += qty_val
+        rate = rate_snapshot if rate_snapshot is not None else unit_price
+        if rate is not None:
+            entry[2] += rate * qty_val
+    return {cid: (int(v[0]), int(v[1]), v[2]) for cid, v in stats.items()}
+
+
+def _build_held_cart_entry(
+    cart: PosCart,
+    *,
+    line_count: int,
+    pos_count: int,
+    total: Decimal,
+    source_sale: Sale | None,
+) -> dict[str, object]:
     bill_number = None
     buyer_name = None
     bill_date = None
-    if cart.cart_mode == SALE_EDIT_CART_MODE and cart.source_sale_id:
-        source_sale = db.get(Sale, cart.source_sale_id)
-        if source_sale:
-            bill_number = source_sale.bill_number
-            buyer_name = source_sale.buyer_name
-            local_created = local_datetime(source_sale.created_at)
-            bill_date = local_created.isoformat()[:16] if local_created else None
+    if source_sale:
+        bill_number = source_sale.bill_number
+        buyer_name = source_sale.buyer_name
+        local_created = local_datetime(source_sale.created_at)
+        bill_date = local_created.isoformat()[:16] if local_created else None
 
     return {
         "id": cart.id,
@@ -231,10 +264,26 @@ def _held_cart_payload(db: Session, cart: PosCart) -> dict[str, object]:
         "bill_date": bill_date,
         "updated_at": cart.updated_at.isoformat() if cart.updated_at else "",
         "created_at": cart.created_at.isoformat() if cart.created_at else "",
-        "count": payload["count"],
-        "lines": len(payload["items"]),
-        "total": payload["total"],
+        "count": pos_count,
+        "lines": line_count,
+        "total": _money(total),
     }
+
+
+def _held_cart_payload(db: Session, cart: PosCart) -> dict[str, object]:
+    stats = _cart_summary_stats(db, [cart.id]).get(cart.id, (0, 0, Decimal("0")))
+    source_sale = (
+        db.get(Sale, cart.source_sale_id)
+        if cart.cart_mode == SALE_EDIT_CART_MODE and cart.source_sale_id
+        else None
+    )
+    return _build_held_cart_entry(
+        cart,
+        line_count=stats[0],
+        pos_count=stats[1],
+        total=stats[2],
+        source_sale=source_sale,
+    )
 
 
 def _held_carts_payload(db: Session) -> list[dict[str, object]]:
@@ -243,7 +292,41 @@ def _held_carts_payload(db: Session) -> list[dict[str, object]]:
         .where(PosCart.status == HELD_CART_STATUS)
         .order_by(PosCart.id.desc())
     ).scalars().all()
-    return [_held_cart_payload(db, cart) for cart in carts if _held_cart_is_today(cart) and _cart_has_items(db, cart)]
+    today_carts = [cart for cart in carts if _held_cart_is_today(cart)]
+    if not today_carts:
+        return []
+    stats_by_cart = _cart_summary_stats(db, [cart.id for cart in today_carts])
+    non_empty_carts = [cart for cart in today_carts if stats_by_cart.get(cart.id, (0, 0, Decimal("0")))[0] > 0]
+    if not non_empty_carts:
+        return []
+
+    sale_ids = list({
+        cart.source_sale_id
+        for cart in non_empty_carts
+        if cart.cart_mode == SALE_EDIT_CART_MODE and cart.source_sale_id
+    })
+    sales_by_id = (
+        {
+            sale.id: sale
+            for sale in db.scalars(select(Sale).where(Sale.id.in_(sale_ids))).all()
+        }
+        if sale_ids
+        else {}
+    )
+    results = []
+    for cart in non_empty_carts:
+        line_count, pos_count, total = stats_by_cart[cart.id]
+        source_sale = sales_by_id.get(cart.source_sale_id) if cart.cart_mode == SALE_EDIT_CART_MODE else None
+        results.append(
+            _build_held_cart_entry(
+                cart,
+                line_count=line_count,
+                pos_count=pos_count,
+                total=total,
+                source_sale=source_sale,
+            )
+        )
+    return results
 
 
 def _active_cart_item_or_error(db: Session, item_id: int) -> PosCartItem | JSONResponse:
@@ -360,14 +443,36 @@ def _compute_cart_version(db: Session, cart: PosCart | None) -> tuple[str, int]:
         func.count(PosCartItem.id),
         func.coalesce(func.sum(PosCartItem.qty), 0),
         func.coalesce(func.sum(PosCartItem.rate_snapshot * PosCartItem.qty), 0),
+        func.coalesce(func.sum(PosCartItem.mrp_snapshot), 0),
         func.max(PosCartItem.updated_at),
     ).filter(PosCartItem.cart_id == cart.id).first()
     item_count = items_summary[0] if items_summary else 0
     qty_sum = items_summary[1] if items_summary else 0
     rate_sum = items_summary[2] if items_summary else 0
-    max_updated = items_summary[3] if items_summary else None
-    version_str = f"{cart.id}-{cart.cart_mode}-{cart.source_sale_id}-{item_count}-{qty_sum}-{rate_sum}-{cart.updated_at}-{max_updated}"
+    mrp_sum = items_summary[3] if items_summary else 0
+    max_updated = items_summary[4] if items_summary else None
+    version_str = f"{cart.id}-{cart.cart_mode}-{cart.source_sale_id}-{item_count}-{qty_sum}-{rate_sum}-{mrp_sum}-{cart.updated_at}-{max_updated}"
     return version_str, int(item_count or 0)
+
+
+def _compute_catalog_version(db: Session) -> str:
+    variant_count, variant_max_updated = db.query(
+        func.count(LabelVariant.id),
+        func.max(LabelVariant.updated_at),
+    ).filter(LabelVariant.status == "active").first()
+    family_count, family_max_updated = db.query(
+        func.count(ProductFamily.id),
+        func.max(ProductFamily.updated_at),
+    ).first()
+    tally_count, tally_max_updated = db.query(
+        func.count(TallyItem.id),
+        func.max(TallyItem.updated_at),
+    ).filter(TallyItem.active_status == "active").first()
+    return (
+        f"v:{variant_count}:{variant_max_updated}"
+        f"|f:{family_count}:{family_max_updated}"
+        f"|t:{tally_count}:{tally_max_updated}"
+    )
 
 
 def _empty_cart_payload() -> dict[str, object]:
@@ -381,6 +486,14 @@ def _empty_cart_payload() -> dict[str, object]:
         "total": "0.00",
         "count": 0,
     }
+
+
+def _find_cart_item_payload(cart_payload: dict[str, object], item: PosCartItem) -> dict[str, object]:
+    """Reuse an already eager-loaded item dict from _cart_payload when present."""
+    for row in cart_payload.get("items", []):
+        if isinstance(row, dict) and row.get("id") == item.id:
+            return row
+    return _cart_item_payload(item)
 
 
 def _cart_payload(db: Session, cart: PosCart | None = None) -> dict[str, object]:
@@ -560,14 +673,16 @@ def pos_cart(db: Session = Depends(get_db)):
 
 @router.get("/pos/cart/version")
 def pos_cart_version(db: Session = Depends(get_db)):
+    catalog_version = _compute_catalog_version(db)
     cart = _find_active_cart(db, normalize_duplicates=False)
     if not cart:
-        return {"cart_id": None, "version": "empty", "count": 0}
+        return {"cart_id": None, "version": "empty", "count": 0, "catalog_version": catalog_version}
     version_str, item_count = _compute_cart_version(db, cart)
     return {
         "cart_id": cart.id,
         "version": version_str,
         "count": item_count,
+        "catalog_version": catalog_version,
     }
 
 
@@ -1047,7 +1162,7 @@ def pos_search_catalog(db: Session = Depends(get_db)):
             "exact_barcode": False,
             "exact_match": False,
         })
-    return {"ok": True, "items": variant_results + tally_results}
+    return {"ok": True, "catalog_version": _compute_catalog_version(db), "items": variant_results + tally_results}
 
 
 @router.post("/pos/checkout")
@@ -1147,7 +1262,11 @@ def _pos_scan_sync(payload: dict, db: Session):
         return _json_error("Enter or scan a barcode.", status_code=400, status="empty")
 
     if variant_id:
-        variant = db.get(LabelVariant, variant_id)
+        variant = db.scalar(
+            select(LabelVariant)
+            .options(joinedload(LabelVariant.family))
+            .where(LabelVariant.id == variant_id)
+        )
         if not variant or variant.status != "active":
             return _json_error("Item not found.", status_code=404, status="not_found")
     else:
@@ -1207,13 +1326,14 @@ def _pos_scan_sync(payload: dict, db: Session):
     db.add(item)
     db.commit()
     db.refresh(item)
+    cart_payload = _cart_payload(db, cart)
     return {
         "ok": True,
         "status": "updated" if is_update else "added",
         "message": "Quantity updated." if is_update else "Added to cart.",
         "barcode": barcode,
-        "item": _cart_item_payload(item),
-        "cart": _cart_payload(db, cart),
+        "item": _find_cart_item_payload(cart_payload, item),
+        "cart": cart_payload,
     }
 
 
@@ -1285,12 +1405,13 @@ def add_tally_item_to_cart(tally_item_id: int, db: Session = Depends(get_db)):
     db.add(item)
     db.commit()
     db.refresh(item)
+    cart_payload = _cart_payload(db, cart)
     return {
         "ok": True,
         "status": "added",
         "message": "Added to cart.",
-        "item": _cart_item_payload(item),
-        "cart": _cart_payload(db, cart),
+        "item": _find_cart_item_payload(cart_payload, item),
+        "cart": cart_payload,
     }
 
 
@@ -1461,7 +1582,7 @@ def _replace_pos_item_sync(item_id: int, payload: dict, db: Session):
                 _apply_variant_to_cart_item(item, variant, preserve_values=False)
     elif result_type == "tally_item":
         tally_item = db.get(TallyItem, result_id)
-        if not tally_item or not tally_item.active_status:
+        if not tally_item or tally_item.active_status != "active":
             return _json_error("Tally item was not found.", status_code=404, status="not_found")
         tally_name = tally_item.name or "Tally item"
         if item.source_type == "tally_item" and item.tally_stock_item_name_snapshot == tally_name:
@@ -1482,13 +1603,13 @@ def _replace_pos_item_sync(item_id: int, payload: dict, db: Session):
         db.refresh(merged_item)
         result_payload = _cart_payload(db, merged_item.cart)
         result_payload["merged_item_id"] = merged_item.id
-        result_payload["item"] = _cart_item_payload(merged_item)
+        result_payload["item"] = _find_cart_item_payload(result_payload, merged_item)
         result_payload["status"] = "merged"
         result_payload["message"] = "Merged with existing line."
         return result_payload
     db.refresh(item)
     result_payload = _cart_payload(db, item.cart)
-    result_payload["item"] = _cart_item_payload(item)
+    result_payload["item"] = _find_cart_item_payload(result_payload, item)
     return result_payload
 
 

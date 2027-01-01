@@ -1,17 +1,25 @@
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import os
 from pathlib import Path
 from urllib.parse import urlencode
 
 from fastapi import APIRouter, Depends, Form, Request
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
+from fastapi.concurrency import run_in_threadpool
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response
 from fastapi.templating import Jinja2Templates
 from sqlalchemy.orm import Session
 
 from app.config import PREVIEWS_DIR, TEMPLATES_DIR
 from app.db import get_db
 from app.models import LabelVariant, PrintJob, TemplateMaster
+from app.services.backup_service import (
+    BackupError,
+    backup_manager,
+    create_verified_backup_zip,
+    r2_list_backups,
+)
 from app.services.barcode_service import generate_configured_barcode
 from app.services.bartender_activex_service import (
     BarTenderActiveXError,
@@ -717,15 +725,17 @@ def settings(
     settings_error: str | None = None,
     db: Session = Depends(get_db),
 ):
+    ctx = settings_context(
+        request,
+        db,
+        settings_saved=settings_saved,
+        settings_error=settings_error,
+    )
+    ctx["backup_status"] = backup_manager.status_snapshot()
     return templates.TemplateResponse(
         request,
         "settings.html",
-        settings_context(
-            request,
-            db,
-            settings_saved=settings_saved,
-            settings_error=settings_error,
-        ),
+        ctx,
     )
 
 
@@ -847,3 +857,42 @@ def update_upi_settings(
     except ValueError as exc:
         return RedirectResponse(f"/settings?{urlencode({'settings_error': str(exc)})}", status_code=303)
     return RedirectResponse("/settings?settings_saved=1", status_code=303)
+
+
+@router.get("/settings/backup/status")
+async def backup_status(include_remote: int = 0):
+    payload = backup_manager.status_snapshot()
+    if include_remote and payload.get("configured"):
+        try:
+            payload["remote_backups"] = await run_in_threadpool(r2_list_backups, limit=15)
+        except Exception as exc:
+            payload["remote_list_error"] = str(exc)
+    return JSONResponse(payload)
+
+
+@router.post("/settings/backup/now")
+async def trigger_r2_backup_now():
+    try:
+        result = await run_in_threadpool(backup_manager.run_backup_now, force=True)
+    except BackupError as exc:
+        return RedirectResponse(f"/settings?{urlencode({'settings_error': str(exc)})}", status_code=303)
+    except Exception as exc:
+        return RedirectResponse(f"/settings?{urlencode({'settings_error': f'R2 backup failed: {exc}'})}", status_code=303)
+    if not result.get("ok"):
+        msg = str(result.get("message") or "Cloudflare R2 backup failed.")
+        return RedirectResponse(f"/settings?{urlencode({'settings_error': msg})}", status_code=303)
+    return RedirectResponse("/settings?settings_saved=1", status_code=303)
+
+
+@router.get("/settings/backup/download")
+async def download_verified_backup():
+    try:
+        zip_bytes, _ = await run_in_threadpool(create_verified_backup_zip)
+    except Exception as exc:
+        return RedirectResponse(f"/settings?{urlencode({'settings_error': f'Backup failed: {exc}'})}", status_code=303)
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+    return Response(
+        content=zip_bytes,
+        media_type="application/zip",
+        headers={"Content-Disposition": f'attachment; filename="shopbridge_backup_{stamp}.zip"'},
+    )

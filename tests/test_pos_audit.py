@@ -442,3 +442,178 @@ def test_discard_purges_cart_and_items(db_session):
     db_session.expire_all()
     assert db_session.get(PosCart, cart_id) is None
     assert db_session.get(PosCartItem, item_id) is None
+
+
+def test_catalog_version_changes_on_new_variant(db_session):
+    client = TestClient(app)
+    v_before = client.get("/pos/cart/version")
+    assert v_before.status_code == 200
+    cat_ver_1 = v_before.json()["catalog_version"]
+    assert cat_ver_1
+
+    cat_resp_1 = client.get("/pos/search/catalog")
+    assert cat_resp_1.status_code == 200
+    assert cat_resp_1.json()["catalog_version"] == cat_ver_1
+
+    family = ProductFamily(family_name="Catalog Sync Family", category="General")
+    db_session.add(family)
+    db_session.commit()
+    variant = LabelVariant(
+        family_id=family.id,
+        barcode=f"CAT_{uuid.uuid4().hex[:6].upper()}",
+        item_display_name="Catalog Sync Variant",
+        selling_price=Decimal("30.00"),
+        mrp=Decimal("35.00"),
+        status="active",
+    )
+    db_session.add(variant)
+    db_session.commit()
+    try:
+        v_after = client.get("/pos/cart/version")
+        assert v_after.status_code == 200
+        cat_ver_2 = v_after.json()["catalog_version"]
+        assert cat_ver_2 != cat_ver_1
+
+        cat_resp_2 = client.get("/pos/search/catalog")
+        assert cat_resp_2.status_code == 200
+        assert cat_resp_2.json()["catalog_version"] == cat_ver_2
+        assert any(i.get("barcode") == variant.barcode for i in cat_resp_2.json()["items"])
+    finally:
+        db_session.delete(variant)
+        db_session.delete(family)
+        db_session.commit()
+
+
+def test_held_carts_batched_summary_matches_items(db_session):
+    cart = PosCart(status="held", cart_mode="normal")
+    db_session.add(cart)
+    db_session.commit()
+    db_session.refresh(cart)
+
+    i1 = PosCartItem(
+        cart_id=cart.id,
+        qty=2,
+        unit_price=Decimal("50.00"),
+        rate_snapshot=Decimal("50.00"),
+        item_name_snapshot="Held Sum A",
+        source_type="tally_item",
+        tally_stock_item_name_snapshot="Held Sum A",
+    )
+    i2 = PosCartItem(
+        cart_id=cart.id,
+        qty=-1,
+        unit_price=Decimal("20.00"),
+        rate_snapshot=Decimal("20.00"),
+        item_name_snapshot="Held Sum B",
+        source_type="tally_item",
+        tally_stock_item_name_snapshot="Held Sum B",
+    )
+    db_session.add_all([i1, i2])
+    db_session.commit()
+
+    client = TestClient(app)
+    try:
+        r = client.get("/pos/cart/held")
+        assert r.status_code == 200
+        entry = next((x for x in r.json()["items"] if x["id"] == cart.id), None)
+        assert entry is not None
+        assert entry["lines"] == 2
+        assert entry["count"] == 2
+        assert entry["total"] == "80.00"
+    finally:
+        c = db_session.get(PosCart, cart.id)
+        if c:
+            db_session.delete(c)
+            db_session.commit()
+
+
+def test_replace_rejects_inactive_tally_item(db_session):
+    cart = PosCart(status="active", cart_mode="normal")
+    db_session.add(cart)
+    db_session.commit()
+    db_session.refresh(cart)
+
+    active_item = PosCartItem(
+        cart_id=cart.id,
+        qty=1,
+        unit_price=Decimal("10.00"),
+        rate_snapshot=Decimal("10.00"),
+        item_name_snapshot="Starting Line",
+        source_type="tally_item",
+        tally_stock_item_name_snapshot="Starting Line",
+    )
+    inactive_tally = TallyItem(
+        name=f"Inactive_{uuid.uuid4().hex[:6]}",
+        normalized_name=f"inactive_{uuid.uuid4().hex[:6]}",
+        active_status="inactive",
+    )
+    db_session.add_all([active_item, inactive_tally])
+    db_session.commit()
+
+    client = TestClient(app)
+    try:
+        resp = client.post(
+            f"/pos/cart/items/{active_item.id}/replace",
+            json={"result_type": "tally_item", "id": inactive_tally.id},
+        )
+        assert resp.status_code == 404
+    finally:
+        db_session.delete(inactive_tally)
+        c = db_session.get(PosCart, cart.id)
+        if c:
+            db_session.delete(c)
+        db_session.commit()
+
+
+def test_cart_version_updates_on_mrp_only_edit(db_session):
+    cart = PosCart(status="active", cart_mode="normal")
+    db_session.add(cart)
+    db_session.commit()
+    db_session.refresh(cart)
+
+    line = PosCartItem(
+        cart_id=cart.id,
+        qty=1,
+        unit_price=Decimal("80.00"),
+        rate_snapshot=Decimal("80.00"),
+        mrp_snapshot=Decimal("100.00"),
+        item_name_snapshot="MRP Version Test",
+        source_type="tally_item",
+        tally_stock_item_name_snapshot="MRP Version Test",
+    )
+    db_session.add(line)
+    db_session.commit()
+
+    client = TestClient(app)
+    try:
+        v1 = client.get("/pos/cart/version").json()["version"]
+        r_upd = client.post(f"/pos/cart/items/{line.id}/update", json={"mrp": "120.00"})
+        assert r_upd.status_code == 200
+        v2 = client.get("/pos/cart/version").json()["version"]
+        assert v2 != v1
+        assert r_upd.json()["version"] == v2
+    finally:
+        c = db_session.get(PosCart, cart.id)
+        if c:
+            db_session.delete(c)
+            db_session.commit()
+
+
+def test_pos_html_contains_fast_scan_and_valid_js():
+    client = TestClient(app)
+    resp = client.get("/pos")
+    assert resp.status_code == 200
+    html = resp.text
+    for marker in (
+        "exactBarcodeMap",
+        "refreshSearchCatalog",
+        "looksLikeBarcodeToken",
+        "scheduleCartPoll",
+        "updateBillNavSelectionDom",
+        "tallyConfirmModal",
+        "askTallyConfirm",
+        "applyOptimisticTallyAdd",
+        "applyOptimisticBarcodeHit",
+    ):
+        assert marker in html
+    assert html.count("window.confirm(") <= 1  # fallback inside askTallyConfirm only

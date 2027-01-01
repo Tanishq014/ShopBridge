@@ -407,3 +407,244 @@ def test_redirect_and_phone_json_expose_pending_csv_fallback_errors():
 
     msg = _print_status_message(SimpleNamespace(get=lambda cls, jid: job), 42)
     assert msg is None
+
+
+def test_five_digit_template_sample_produces_five_digit_barcodes_even_with_long_override(monkeypatch, tmp_path):
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+    from app.db import Base
+    from app.models import TemplateMaster
+    from app.services.barcode_service import _barcode_length, assign_barcode
+    from app.services.workflow.print_orchestration_service import PrintNewStockInput, process_new_stock_print
+
+    engine = create_engine("sqlite:///:memory:")
+    Base.metadata.create_all(bind=engine)
+    Session = sessionmaker(bind=engine)
+    db = Session()
+    try:
+        small_btw = tmp_path / "small_1.btw"
+        small_btw.write_text("dummy", encoding="utf-8")
+        tpl = TemplateMaster(
+            template_id="SMALL_5_TEST",
+            template_name="Small 5 Digit",
+            bartender_file_path=str(small_btw),
+            required_fields="mrp,barcode,coded_price",
+            barcode_sample_value="12345",
+            active_status=True,
+        )
+        db.add(tpl)
+        db.commit()
+        db.refresh(tpl)
+
+        assert _barcode_length(tpl) == 5
+        assert len(assign_barcode(db, template=tpl)) == 5
+
+        created = {}
+
+        def fake_create_job(db_arg, variant, template, copies):
+            created["barcode"] = variant.barcode
+            return SimpleNamespace(id=1, variant_id=variant.id, variant=variant, status="printed", error_message=None)
+
+        monkeypatch.setattr("app.services.workflow.print_orchestration_service.create_print_job", fake_create_job)
+        process_new_stock_print(
+            db,
+            PrintNewStockInput(
+                workflow_mode="print",
+                existing_variant_id="",
+                family_id="",
+                family_name="Test 5-Digit Item",
+                category="cosmetics",
+                barcode="L7BJKMJ8",
+                brand="",
+                item_display_name="Test 5-Digit Item",
+                article_no="",
+                size="",
+                batch_no="",
+                expiry="",
+                mrp="49",
+                selling_price="35",
+                coded_price="TXK",
+                extra_field_values="{}",
+                selected_price_code_key="",
+                print_without_billing_price=False,
+                force_new_barcode=False,
+                template_id=tpl.id,
+                copies=1,
+                manual_barcode_override=False,
+            ),
+        )
+        assert len(created["barcode"]) == 5
+    finally:
+        db.close()
+
+
+def test_dirty_format_reset_on_extract_named_substring_values(monkeypatch, tmp_path):
+    btw = tmp_path / "five_digit.btw"
+    btw.write_text("dummy", encoding="utf-8")
+
+    bts._TEMPLATE_FIELD_CACHE.clear()
+    bts._DIRTY_PRINT_FORMATS.clear()
+    bts._OPEN_FORMAT_MTIMES.clear()
+
+    state = {"sub_value": "12345", "resets": 0, "closed": 0}
+
+    class FakeFormat:
+        def __init__(self):
+            self.FileName = str(btw)
+            self.IdenticalCopiesOfLabel = 0
+            self.NamedSubStrings = SimpleNamespace(
+                GetAll=lambda a, b: f"barcode,{state['sub_value']}:mrp,99:"
+            )
+
+        def SetNamedSubStringValue(self, k, v):
+            if k == "barcode":
+                state["sub_value"] = v
+
+        def PrintOut(self, wait_for_completion, show_status):
+            return 0
+
+        def Close(self, save_changes):
+            state["closed"] += 1
+            state["sub_value"] = "12345"
+
+    class OpenFormatsCollection:
+        def __init__(self):
+            self.items = []
+
+        @property
+        def Count(self):
+            return len(self.items)
+
+        def __iter__(self):
+            return iter(self.items)
+
+        def Open(self, path, read_only, password):
+            for existing in self.items:
+                if existing.FileName == path:
+                    return existing
+            fmt = FakeFormat()
+            self.items.append(fmt)
+            return fmt
+
+    open_formats = OpenFormatsCollection()
+
+    def fake_reset(bt_app, constants):
+        state["resets"] += 1
+        bts._OPEN_FORMAT_MTIMES.clear()
+        bts._DIRTY_PRINT_FORMATS.clear()
+        for existing in list(open_formats.items):
+            existing.Close(1)
+        open_formats.items.clear()
+
+    class FakeClient:
+        constants = SimpleNamespace(btDoNotSaveChanges=1)
+
+        def Dispatch(self, progid):
+            return SimpleNamespace(Visible=False, Formats=open_formats)
+
+        def DispatchEx(self, progid):
+            return SimpleNamespace(Visible=False, Formats=open_formats)
+
+    @contextmanager
+    def fake_com_session():
+        yield FakeClient()
+
+    monkeypatch.setattr(bts, "_com_session", fake_com_session)
+    monkeypatch.setattr(bts, "_reset_bartender_engine", fake_reset)
+
+    bts.print_with_named_substrings(str(btw), {"barcode": "999999"}, copies=1)
+    assert state["sub_value"] == "999999"
+
+    extracted = bts.extract_named_substring_values(str(btw))
+    assert extracted["barcode"] == "12345"
+    assert state["resets"] == 1
+    assert state["closed"] >= 1
+
+
+def test_receiving_refresh_fields_ctrl_f_and_template_barcode_info(monkeypatch, tmp_path):
+    from fastapi.testclient import TestClient
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+    from sqlalchemy.pool import StaticPool
+    from app.db import Base, get_db
+    from app.main import app
+    from app.models import TemplateMaster
+    from app.schemas import ReceivingSessionCreate
+    from app.services.receiving_service import create_receiving_session, get_or_create_supplier
+    from app.services.workflow import template_field_service
+
+    engine = create_engine(
+        "sqlite:///:memory:",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    Base.metadata.create_all(bind=engine)
+    Session = sessionmaker(bind=engine)
+    db = Session()
+
+    supplier = get_or_create_supplier(db, "Test Supplier")
+    session = create_receiving_session(db, ReceivingSessionCreate(supplier_id=supplier.id))
+
+    btw = tmp_path / "sticker_5.btw"
+    btw.write_text("dummy", encoding="utf-8")
+    tpl = TemplateMaster(
+        template_id="STICKER_5_ROUTE",
+        template_name="Sticker 5 Test",
+        bartender_file_path=str(btw),
+        required_fields="barcode,mrp",
+        semantic_mappings='{"barcode": "barcode", "mrp": "mrp"}',
+        active_status=True,
+    )
+    db.add(tpl)
+    db.commit()
+    db.refresh(tpl)
+
+    monkeypatch.setattr(
+        template_field_service,
+        "extract_named_substring_values",
+        lambda path: {"barcode": "12345", "item_name": "Demo", "mrp": "99"},
+    )
+    monkeypatch.setattr("app.services.template_folder_service.BARTENDER_TEMPLATES_DIR", tmp_path)
+
+    def _override_get_db():
+        try:
+            yield db
+        finally:
+            pass
+
+    app.dependency_overrides[get_db] = _override_get_db
+    try:
+        client = TestClient(app)
+        opened_paths = []
+        monkeypatch.setattr("app.routes.receiving.os.startfile", lambda p: opened_paths.append(p), raising=False)
+        open_res = client.post(f"/receiving/templates/{tpl.id}/open")
+        assert open_res.status_code == 200
+        assert open_res.json()["ok"] is True
+        assert opened_paths == [str(btw)]
+
+        res = client.post(f"/receiving/templates/{tpl.id}/refresh-fields")
+        assert res.status_code == 200
+        data = res.json()
+        assert data["ok"] is True
+        assert data["template"]["barcode_length"] == 5
+        assert data["template"]["barcode_sample_value"] == "12345"
+        assert "5-digit barcode" in data["message"]
+
+        rec = client.get(f"/receiving/{session.id}")
+        assert rec.status_code == 200
+        assert 'id="grid-open-template-btn"' in rec.text
+        assert 'id="grid-refresh-fields-btn"' in rec.text
+        assert 'id="grid-template-actions"' in rec.text
+        assert "event.ctrlKey" in rec.text and ".select()" in rec.text
+
+        tpl_page = client.get("/templates")
+        assert tpl_page.status_code == 200
+        assert "Barcode: 5 chars (sample: 12345)" in tpl_page.text
+
+        pos_page = client.get("/pos")
+        assert pos_page.status_code == 200
+        assert "focusPosSearchAndSelect" in pos_page.text
+    finally:
+        app.dependency_overrides.pop(get_db, None)
+        db.close()
+
