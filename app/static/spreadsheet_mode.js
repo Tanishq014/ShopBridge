@@ -938,7 +938,7 @@ document.addEventListener('DOMContentLoaded', () => {
             } else {
                 previewSpan.textContent = '';
                 previewSpan.style.display = 'none';
-                if (cleanCode && sellInput) {
+                if (sellInput) {
                     sellInput.value = '';
                 }
             }
@@ -1585,7 +1585,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 }
                 
                 if (copies > 24) {
-                    const itemName = tr.querySelector('.cell-product')?.textContent?.trim() || '';
+                    const itemName = tr.querySelector('.item-title-text')?.textContent?.trim() || '';
                     const confirmed = await window.confirmLargeQuantityPrint(copies, itemName);
                     if (!confirmed) {
                         copiesInput.focus();

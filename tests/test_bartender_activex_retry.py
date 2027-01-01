@@ -995,3 +995,41 @@ def test_receiving_batch_drafts_confirm_and_print_and_stale_extraction_recovery(
         assert "interrupted" in (recovered.error or "").lower()
 
 
+def test_resolve_variant_for_receiving_savepoint_preserves_item_on_collision(tmp_path):
+    from datetime import date
+    from decimal import Decimal
+    from unittest.mock import patch
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+    from app.db import Base
+    from app.models import LabelVariant, ProductFamily, ReceivingItem, ReceivingSession, Supplier, TemplateMaster
+    from app.services.receiving_service import confirm_item_pricing
+    import app.services.workflow.variant_resolution_service as vrs
+
+    engine = create_engine(f"sqlite:///{(tmp_path / 'rcv_savepoint.db').as_posix()}", connect_args={"check_same_thread": False})
+    Base.metadata.create_all(bind=engine)
+    Session = sessionmaker(bind=engine, autoflush=False, autocommit=False)
+    with Session() as db:
+        tpl = TemplateMaster(template_id="T_SP", template_name="SP", bartender_file_path=str(tmp_path / "t.btw"), active_status=True, required_fields='["barcode","item_display_name","selling_price"]')
+        sup = Supplier(name="SP Sup")
+        fam = ProductFamily(family_name="CollFam", category="cosmetics", default_unit="PCS")
+        db.add_all([tpl, sup, fam])
+        db.flush()
+        db.add(LabelVariant(barcode="COLLIDE1", family_id=fam.id, item_display_name="Other", selling_price=Decimal("50.00"), status="active"))
+        sess = ReceivingSession(supplier_id=sup.id, invoice_number="INVSP1", invoice_date=date.today(), status="RECEIVING")
+        db.add(sess)
+        db.flush()
+        item = ReceivingItem(session_id=sess.id, template_id=tpl.id, bill_row_number=1, raw_description="Savepoint Item", billing_item="Savepoint Item", pricing_status="PENDING", label_status="UNRESOLVED", tally_status="VERIFIED")
+        db.add(item)
+        db.commit()
+        item_id = item.id
+
+        barcodes = iter(["COLLIDE1", "UNIQUE99"])
+        with patch.object(vrs, "assign_barcode", side_effect=lambda *a, **kw: next(barcodes)):
+            updated = confirm_item_pricing(db, item_id, Decimal("40.00"), Decimal("100.00"), Decimal("85.00"), template_id=tpl.id)
+        assert updated.pricing_status == "CONFIRMED"
+        assert updated.confirmed_selling_price == Decimal("85.00")
+        assert updated.matched_variant is not None
+        assert updated.matched_variant.barcode == "UNIQUE99"
+
+

@@ -4706,6 +4706,10 @@
           }
           const val = event.target && event.target.closest("button")?.value;
           if (val) {
+            if (val === "cancel") {
+              state.selectedUpiVpa = null;
+              return finish(null);
+            }
             if (val === "save_print") {
               state.selectedUpiVpa = (!upi.default_vpa || upi.default_vpa === "cash") ? "" : upi.default_vpa;
             } else {
@@ -4914,6 +4918,10 @@
         return;
       }
 
+      if (event.key === "Shift" || event.key === "CapsLock" || event.key === "NumLock") {
+        return;
+      }
+
       const anyDialogOpen = Array.from(document.querySelectorAll("dialog")).some(d => d.open);
       if (anyDialogOpen) {
         resetGlobalScannerState();
@@ -5050,11 +5058,11 @@
       }
     }, { capture: true });
 
+    let lastBillNavRepeatTime = 0;
+
     document.addEventListener("keydown", async event => {
       if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "a") {
-        const searchPanel = document.getElementById("posSearchPanel");
         const anyModalOpen = Array.from(document.querySelectorAll("dialog")).some(d => d.open);
-        const searchPanelOpen = searchPanel && !searchPanel.hidden;
 
         if (state.billNavBusy || state.checkoutSubmitting || anyModalOpen) {
           // let default Select All work
@@ -5124,6 +5132,15 @@
         event.preventDefault();
         if (state.billNavBusy) {
           return;
+        }
+        if (event.repeat) {
+          const nowRepeat = Date.now();
+          if (nowRepeat - lastBillNavRepeatTime < 85) {
+            return;
+          }
+          lastBillNavRepeatTime = nowRepeat;
+        } else {
+          lastBillNavRepeatTime = Date.now();
         }
         if (!searchPanel.hidden && suggestionOptionCount()) {
           return;

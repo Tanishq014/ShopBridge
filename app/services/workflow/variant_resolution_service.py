@@ -132,12 +132,12 @@ def resolve_variant_for_receiving(
                 template_id=template.id if template else None,
                 status="active"
             )
-            db.add(new_variant)
             try:
-                db.flush()
+                with db.begin_nested():
+                    db.add(new_variant)
+                    db.flush()
                 return new_variant
             except IntegrityError as exc:
-                db.rollback()
                 if manual_barcode.strip():
                     raise ValueError(f"Barcode already exists: {normalize_barcode(manual_barcode)}") from exc
                 if attempt >= 4:

@@ -93,7 +93,7 @@ def _find_listening_pids_windows(port: int) -> list[int]:
         parts = line.split()
         if len(parts) >= 5 and parts[0].upper() == "TCP":
             local_addr, state, pid_str = parts[1], parts[3].upper(), parts[4]
-            if local_addr.endswith(target_suffix) and state == "LISTENING":
+            if local_addr.rsplit(":", 1)[-1] == str(port) and state == "LISTENING":
                 with suppress(ValueError):
                     pid = int(pid_str)
                     if pid > 0 and pid != os.getpid() and pid not in pids:
@@ -333,13 +333,15 @@ def launch_browser(
                 else:
                     _maximize_window_reliably(hwnd, focus=not startup)
             if target_hwnds:
-                if minimized:
-                    # Hold minimized across Chrome's delayed Preferences placement restore.
-                    hold_until = time.monotonic() + 1.5
-                    while time.monotonic() < hold_until:
-                        for hwnd in list(target_hwnds) + _find_shopbridge_window_hwnds():
+                # Hold minimized/maximized briefly across Chrome's delayed Preferences placement restore.
+                hold_until = time.monotonic() + (1.5 if minimized else 1.0)
+                while time.monotonic() < hold_until:
+                    for hwnd in list(target_hwnds) + _find_shopbridge_window_hwnds():
+                        if minimized:
                             _minimize_window_reliably(hwnd)
-                        time.sleep(0.05)
+                        elif not ctypes.windll.user32.IsZoomed(hwnd):
+                            _maximize_window_reliably(hwnd, focus=not startup)
+                    time.sleep(0.05)
                 break
             time.sleep(0.05)
 

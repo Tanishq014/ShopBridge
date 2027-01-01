@@ -1171,13 +1171,17 @@ document.addEventListener('DOMContentLoaded', () => {
   });
 
   async function updateDraft(payload) {
+    const itemId = currentItemId;
+    if (!itemId) return;
     try {
-        await fetch(`/receiving/items/${currentItemId}/draft`, {
+        await fetch(`/receiving/items/${itemId}/draft`, {
             method: 'PUT',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify(payload)
         });
-        loadDraftStatus();
+        if (currentItemId === itemId) {
+            loadDraftStatus();
+        }
     } catch(err) {
         showToast('Failed to update draft', 'error');
     }
@@ -1241,8 +1245,11 @@ document.addEventListener('DOMContentLoaded', () => {
   });
 
   async function loadDraftStatus() {
+    const itemId = currentItemId;
+    if (!itemId) return;
     try {
-        const res = await fetch(`/receiving/items/${currentItemId}/draft_status`);
+        const res = await fetch(`/receiving/items/${itemId}/draft_status`);
+        if (currentItemId !== itemId) return;
         const draft = await res.json();
         window.currentDraft = draft;
         
@@ -1395,8 +1402,8 @@ document.addEventListener('DOMContentLoaded', () => {
         return;
     }
     if (copyCount > 24) {
-        const currentItem = items.find(i => i.id === currentItemId);
-        const itemName = currentItem ? (currentItem.product_family_name || currentItem.billing_item_name || currentItem.raw_billing_name) : '';
+        const currentItem = Array.isArray(window.itemsJson) ? window.itemsJson.find(i => i.id == currentItemId) : null;
+        const itemName = currentItem ? (currentItem.billing_item || currentItem.raw_description || '') : '';
         const confirmed = await window.confirmLargeQuantityPrint(copyCount, itemName);
         if (!confirmed) {
             return;
@@ -1576,7 +1583,7 @@ document.addEventListener('DOMContentLoaded', () => {
                           if (typeof next.select === 'function') next.select();
                       } else if (e.key === 'Enter') {
                           // If at the end (e.g. qty or print btn), try to submit or print
-                          if (active.id === 'input-print-copies') {
+                          if (active.id === 'input-label-copies') {
                               document.getElementById('btn-confirm-print')?.click();
                           }
                       }

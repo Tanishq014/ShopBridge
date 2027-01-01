@@ -103,3 +103,20 @@ def test_launch_shopbridge_cold_start_and_stale_git_lock_cleanup(tmp_path: Path)
 
     assert rc == 0
     assert events == ["pull", ("spawn", 8001), ("browser", "http://127.0.0.1:8001/pos")]
+
+
+def test_find_listening_pids_matches_exact_port_only():
+    fake_netstat = "\n".join(
+        [
+            "  Proto  Local Address          Foreign Address        State           PID",
+            "  TCP    0.0.0.0:18001          0.0.0.0:0              LISTENING       11111",
+            "  TCP    127.0.0.1:80010        0.0.0.0:0              LISTENING       22222",
+            "  TCP    0.0.0.0:8001           0.0.0.0:0              LISTENING       33333",
+            "  TCP    [::]:8001              [::]:0                 LISTENING       44444",
+            "  TCP    127.0.0.1:8001         127.0.0.1:51234        ESTABLISHED     55555",
+        ]
+    )
+    with patch("app.desktop_launcher.sys.platform", "win32"), patch("app.desktop_launcher.subprocess.run") as mock_run:
+        mock_run.return_value.stdout = fake_netstat
+        pids = desktop_launcher._find_listening_pids_windows(8001)
+    assert pids == [33333, 44444]

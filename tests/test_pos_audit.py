@@ -1,5 +1,6 @@
 import uuid
 from decimal import Decimal
+from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import select, update
@@ -766,8 +767,14 @@ def test_decrease_negative_return_qty_and_card_checkout_and_pos_save_print_guard
             "optimisticReverseIds",
             "focusAfterBarcodeLineReplace",
             "resetGlobalScannerState",
+            'event.key === "Shift" || event.key === "CapsLock" || event.key === "NumLock"',
+            "lastBillNavRepeatTime",
+            'if (item.type === "open") return 2;',
         ):
             assert marker in pos_html
+
+        receiving_js = (Path(__file__).resolve().parents[1] / "app" / "static" / "receiving.js").read_text(encoding="utf-8")
+        assert "window.itemsJson" in receiving_js
 
         # Verify editing an existing sale via sale_edit + POST /pos/checkout/json replaces SaleItems cleanly
         load_edit = client.post(f"/pos/cart/load-sale/{created_sale_id}/edit")

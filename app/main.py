@@ -93,7 +93,7 @@ async def lifespan(app: FastAPI):
             if resolve_sqlite_db_path() is not None:
                 try:
                     with SessionLocal() as ckpt_db:
-                        ckpt_db.execute(text("PRAGMA wal_checkpoint(PASSIVE)"))
+                        ckpt_db.execute(text("PRAGMA wal_checkpoint(TRUNCATE)"))
                 except Exception:
                     pass
     finally:
