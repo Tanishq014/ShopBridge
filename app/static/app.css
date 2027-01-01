@@ -1853,7 +1853,7 @@ tbody tr:last-child td {
   flex-direction: column;
   flex: 1;
   min-height: 120px;
-  gap: 3px;
+  gap: 5px;
   max-height: none;
   overflow-y: auto;
   position: relative;
@@ -1870,14 +1870,16 @@ tbody tr:last-child td {
 .pos-held-row {
   background: #ffffff;
   border: 1px solid #d6deec;
-  border-radius: 5px;
+  border-radius: 6px;
   color: var(--text);
   cursor: pointer;
-  display: grid;
-  gap: 1px;
-  padding: 4px 8px;
+  display: flex;
+  flex: 0 0 auto;
+  flex-shrink: 0;
+  gap: 10px;
+  padding: 6px 10px;
   text-align: left;
-  min-height: 0;
+  min-height: 42px;
 }
 
 .pos-held-row strong {
