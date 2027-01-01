@@ -1898,7 +1898,8 @@ tbody tr:last-child td {
 }
 
 .pos-held-row.opened {
-  background: #eff6ff;
+  background: #dceaff;
+  border-color: var(--primary);
   border-left: 4px solid #1f6feb;
 }
 

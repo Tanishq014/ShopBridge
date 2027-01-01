@@ -1485,6 +1485,7 @@
         heldBillList.appendChild(emptyState);
       }
 
+      updateOpenedBillIndicator();
       updateBillNavSelectionDom();
     }
 
@@ -1504,7 +1505,7 @@
     }
 
     function scrollSelectedBillNavIntoView() {
-      const selected = heldBillList.querySelector(".pos-held-row.selected");
+      const selected = heldBillList.querySelector(".pos-held-row.selected") || heldBillList.querySelector(".pos-held-row.opened");
       if (selected) {
         selected.scrollIntoView({block: "nearest", inline: "nearest"});
       }
