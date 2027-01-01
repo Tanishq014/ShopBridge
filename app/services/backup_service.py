@@ -22,7 +22,7 @@ import zipfile
 
 import httpx
 
-from app.config import DATA_DIR, DB_PATH, PROJECT_ROOT
+from app.config import BARTENDER_TEMPLATES_DIR, DATA_DIR, DB_PATH, PROJECT_ROOT
 
 
 logger = logging.getLogger(__name__)
@@ -128,11 +128,15 @@ def create_verified_backup_zip(
     db_path: Path | None = None,
     *,
     include_settings: bool = True,
+    include_templates: bool = True,
+    templates_dir: Path | None = None,
 ) -> tuple[bytes, dict[str, Any]]:
     """Build a verified online SQLite hot-backup ZIP in memory without storing local backup files."""
     source_db = Path(db_path) if db_path is not None else resolve_sqlite_db_path()
     if source_db is None or not source_db.exists():
         raise BackupError("Active SQLite database file was not found.")
+
+    tpl_dir = Path(templates_dir) if templates_dir is not None else BARTENDER_TEMPLATES_DIR
 
     with tempfile.TemporaryDirectory(prefix="sb_backup_") as tmp_dir_raw:
         tmp_dir = Path(tmp_dir_raw)
@@ -169,6 +173,32 @@ def create_verified_backup_zip(
 
         db_bytes_data = snapshot_db.read_bytes()
         db_sha256 = hashlib.sha256(db_bytes_data).hexdigest()
+
+        settings_bytes_data: bytes | None = None
+        settings_path = DATA_DIR / "settings.json"
+        if include_settings and settings_path.exists():
+            settings_bytes_data = settings_path.read_bytes()
+
+        template_entries: list[tuple[str, bytes, str]] = []
+        templates_bytes_total = 0
+        if include_templates and tpl_dir.is_dir():
+            for tpl_path in sorted(tpl_dir.glob("*.btw"), key=lambda p: p.name.lower()):
+                if not tpl_path.is_file():
+                    continue
+                tpl_bytes = tpl_path.read_bytes()
+                tpl_sha = hashlib.sha256(tpl_bytes).hexdigest()
+                arcname = f"bartender_templates/{tpl_path.name}"
+                template_entries.append((arcname, tpl_bytes, tpl_sha))
+                templates_bytes_total += len(tpl_bytes)
+
+        composite = hashlib.sha256()
+        composite.update(f"db:{db_sha256}\n".encode("utf-8"))
+        if settings_bytes_data is not None:
+            composite.update(f"settings:{hashlib.sha256(settings_bytes_data).hexdigest()}\n".encode("utf-8"))
+        for arcname, _tpl_bytes, tpl_sha in template_entries:
+            composite.update(f"{arcname}:{tpl_sha}\n".encode("utf-8"))
+        content_sha256 = composite.hexdigest()
+
         now_utc = datetime.now(timezone.utc)
         manifest: dict[str, Any] = {
             "app": "shopbridge",
@@ -177,6 +207,9 @@ def create_verified_backup_zip(
             "source_db_name": source_db.name,
             "db_bytes": len(db_bytes_data),
             "db_sha256": db_sha256,
+            "content_sha256": content_sha256,
+            "templates_count": len(template_entries),
+            "templates_bytes": templates_bytes_total,
             "integrity_check": "ok",
             "counts": counts,
         }
@@ -184,9 +217,10 @@ def create_verified_backup_zip(
         buf = BytesIO()
         with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
             zf.writestr("shopbridge.db", db_bytes_data)
-            settings_path = DATA_DIR / "settings.json"
-            if include_settings and settings_path.exists():
-                zf.write(settings_path, arcname="settings.json")
+            if settings_bytes_data is not None:
+                zf.writestr("settings.json", settings_bytes_data)
+            for arcname, tpl_bytes, _tpl_sha in template_entries:
+                zf.writestr(arcname, tpl_bytes)
             zf.writestr("manifest.json", json.dumps(manifest, indent=2))
 
         zip_bytes = buf.getvalue()
@@ -372,11 +406,15 @@ def restore_backup_zip_bytes(
     *,
     target_db_path: Path | None = None,
     restore_settings: bool = True,
+    restore_templates: bool = True,
+    templates_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Verify and restore a backed-up SQLite snapshot ZIP cleanly onto disk."""
     dest_db = Path(target_db_path) if target_db_path is not None else DB_PATH
+    dest_tpl_dir = Path(templates_dir) if templates_dir is not None else BARTENDER_TEMPLATES_DIR
     with tempfile.TemporaryDirectory(prefix="sb_restore_") as tmp_dir_raw:
         tmp_dir = Path(tmp_dir_raw)
+        template_files: list[tuple[str, bytes]] = []
         with zipfile.ZipFile(BytesIO(zip_bytes), "r") as zf:
             names = set(zf.namelist())
             if "shopbridge.db" not in names:
@@ -392,6 +430,14 @@ def restore_backup_zip_bytes(
                     manifest = {}
 
             settings_bytes = zf.read("settings.json") if restore_settings and "settings.json" in names else None
+            if restore_templates:
+                for arcname in sorted(names):
+                    if not arcname.startswith("bartender_templates/") or not arcname.lower().endswith(".btw"):
+                        continue
+                    rel = arcname[len("bartender_templates/"):]
+                    if not rel or "/" in rel or "\\" in rel or rel in {".", ".."} or Path(rel).name != rel:
+                        continue
+                    template_files.append((rel, zf.read(arcname)))
 
         check_conn = sqlite3.connect(str(extracted_db), timeout=15.0)
         try:
@@ -421,10 +467,16 @@ def restore_backup_zip_bytes(
             settings_dest.parent.mkdir(parents=True, exist_ok=True)
             settings_dest.write_bytes(settings_bytes)
 
+        if template_files:
+            dest_tpl_dir.mkdir(parents=True, exist_ok=True)
+            for tpl_name, tpl_bytes in template_files:
+                (dest_tpl_dir / tpl_name).write_bytes(tpl_bytes)
+
         return {
             "ok": True,
             "restored_db": str(dest_db),
             "db_sha256": actual_sha,
+            "restored_templates": len(template_files),
             "manifest": manifest,
         }
 
@@ -486,6 +538,7 @@ class R2BackupManager:
         force: bool = False,
         settings: R2BackupSettings | None = None,
         db_path: Path | None = None,
+        templates_dir: Path | None = None,
     ) -> dict[str, Any]:
         cfg = settings or get_r2_backup_settings()
         if not cfg.is_configured:
@@ -495,15 +548,18 @@ class R2BackupManager:
             return {"ok": False, "status": "unconfigured", "message": "Cloudflare R2 credentials are missing."}
 
         with self._op_lock:
-            zip_bytes, manifest = create_verified_backup_zip(db_path=db_path)
+            zip_bytes, manifest = create_verified_backup_zip(db_path=db_path, templates_dir=templates_dir)
             db_sha256 = manifest["db_sha256"]
+            content_sha256 = manifest.get("content_sha256") or db_sha256
 
             known_sha = self._last_uploaded_sha
             if not force and known_sha is None:
                 try:
                     latest_ptr = r2_get_latest_pointer(cfg)
-                    if latest_ptr and latest_ptr.get("db_sha256"):
-                        known_sha = str(latest_ptr["db_sha256"])
+                    if latest_ptr:
+                        known_ptr_sha = latest_ptr.get("content_sha256") or latest_ptr.get("db_sha256")
+                        if known_ptr_sha:
+                            known_sha = str(known_ptr_sha)
                         with self._state_lock:
                             self._last_uploaded_sha = known_sha
                             self._last_key = self._last_key or latest_ptr.get("key")
@@ -511,7 +567,7 @@ class R2BackupManager:
                 except Exception as exc:
                     logger.warning("Could not read latest R2 backup pointer: %s", exc)
 
-            if not force and known_sha == db_sha256:
+            if not force and known_sha == content_sha256:
                 with self._state_lock:
                     self._dirty = False
                     self._dirty_since = None
@@ -521,15 +577,16 @@ class R2BackupManager:
                 return {
                     "ok": True,
                     "status": "unchanged",
-                    "message": "Database unchanged since last R2 backup.",
+                    "message": "Database and templates unchanged since last R2 backup.",
                     "db_sha256": db_sha256,
+                    "content_sha256": content_sha256,
                     "key": self._last_key,
                 }
 
             now_utc = datetime.now(timezone.utc)
             date_folder = now_utc.strftime("%Y-%m-%d")
             stamp = now_utc.strftime("%Y%m%d_%H%M%S")
-            object_key = f"{cfg.prefix}/{date_folder}/shopbridge_{stamp}_{db_sha256[:8]}.zip"
+            object_key = f"{cfg.prefix}/{date_folder}/shopbridge_{stamp}_{content_sha256[:8]}.zip"
 
             put_resp = _r2_signed_request(
                 "PUT",
@@ -550,7 +607,10 @@ class R2BackupManager:
                 "key": object_key,
                 "uploaded_at": now_utc.isoformat(),
                 "db_sha256": db_sha256,
+                "content_sha256": content_sha256,
                 "db_bytes": manifest["db_bytes"],
+                "templates_count": manifest.get("templates_count", 0),
+                "templates_bytes": manifest.get("templates_bytes", 0),
                 "zip_bytes": manifest["zip_bytes"],
                 "hostname": manifest["hostname"],
                 "counts": manifest.get("counts", {}),
@@ -575,7 +635,7 @@ class R2BackupManager:
             with self._state_lock:
                 self._dirty = False
                 self._dirty_since = None
-                self._last_uploaded_sha = db_sha256
+                self._last_uploaded_sha = content_sha256
                 self._last_status = "uploaded"
                 self._last_uploaded_at = now_utc.isoformat()
                 self._last_key = object_key
@@ -584,9 +644,10 @@ class R2BackupManager:
                 self._last_counts = manifest.get("counts", {})
 
             logger.info(
-                "Uploaded verified R2 backup: key=%s size=%d bytes pruned=%d",
+                "Uploaded verified R2 backup: key=%s size=%d bytes templates=%d pruned=%d",
                 object_key,
                 len(zip_bytes),
+                manifest.get("templates_count", 0),
                 pruned,
             )
             return {
@@ -596,6 +657,7 @@ class R2BackupManager:
                 "key": object_key,
                 "zip_bytes": len(zip_bytes),
                 "db_sha256": db_sha256,
+                "content_sha256": content_sha256,
                 "pruned": pruned,
                 "manifest": manifest,
             }

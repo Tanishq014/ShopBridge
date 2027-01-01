@@ -145,6 +145,7 @@ def _should_trigger_r2_backup(path: str, method: str, status_code: int) -> bool:
         or path.startswith("/variants")
         or path.startswith("/families")
         or path.startswith("/receiving")
+        or path.startswith("/templates")
         or path.startswith("/tally")
         or path.startswith("/settings")
     )

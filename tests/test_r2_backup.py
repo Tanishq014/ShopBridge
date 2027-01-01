@@ -47,18 +47,34 @@ def test_hot_backup_captures_uncheckpointed_wal_and_restores(tmp_path: Path):
     conn.execute("INSERT INTO sales (bill_number) VALUES ('BILL-002-WAL')")
     conn.commit()
 
-    zip_bytes, manifest = create_verified_backup_zip(db_path=db_file, include_settings=False)
+    tpl_dir = tmp_path / "bartender_templates"
+    tpl_dir.mkdir()
+    (tpl_dir / "small_1.btw").write_bytes(b"BTW-SMALL-1")
+    (tpl_dir / "ignore.txt").write_text("not btw", encoding="utf-8")
+
+    zip_bytes, manifest = create_verified_backup_zip(db_path=db_file, include_settings=False, templates_dir=tpl_dir)
     conn.close()
 
     assert manifest["integrity_check"] == "ok"
     assert manifest["counts"]["sales"] == 2
+    assert manifest["templates_count"] == 1
 
     with zipfile.ZipFile(BytesIO(zip_bytes), "r") as zf:
-        assert {"shopbridge.db", "manifest.json"} <= set(zf.namelist())
+        names = set(zf.namelist())
+        assert {"shopbridge.db", "manifest.json", "bartender_templates/small_1.btw"} <= names
+        assert "bartender_templates/ignore.txt" not in names
 
     restore_target = tmp_path / "restored" / "shopbridge.db"
-    res = restore_backup_zip_bytes(zip_bytes, target_db_path=restore_target, restore_settings=False)
+    restored_tpl_dir = tmp_path / "restored" / "bartender_templates"
+    res = restore_backup_zip_bytes(
+        zip_bytes,
+        target_db_path=restore_target,
+        restore_settings=False,
+        templates_dir=restored_tpl_dir,
+    )
     assert res["ok"] is True
+    assert res["restored_templates"] == 1
+    assert (restored_tpl_dir / "small_1.btw").read_bytes() == b"BTW-SMALL-1"
 
     restored_conn = sqlite3.connect(str(restore_target))
     try:
@@ -108,14 +124,24 @@ def test_r2_manager_dedup_and_retention_pruning(tmp_path: Path):
             return Resp(204)
         return Resp(400)
 
+    tpl_dir = tmp_path / "bartender_templates"
+    tpl_dir.mkdir()
+    (tpl_dir / "small_1.btw").write_bytes(b"V1")
+
     cfg = _dummy_settings(retention_count=1)
     mgr = R2BackupManager()
     with patch.object(backup_service, "_r2_signed_request", side_effect=fake_request):
-        r1 = mgr.run_backup_now(force=False, settings=cfg, db_path=db_file)
+        r1 = mgr.run_backup_now(force=False, settings=cfg, db_path=db_file, templates_dir=tpl_dir)
         assert r1["status"] == "uploaded"
 
-        r2 = mgr.run_backup_now(force=False, settings=cfg, db_path=db_file)
+        r2 = mgr.run_backup_now(force=False, settings=cfg, db_path=db_file, templates_dir=tpl_dir)
         assert r2["status"] == "unchanged"
+
+        # Editing only a BarTender template must trigger a fresh upload even when DB is unchanged
+        (tpl_dir / "small_1.btw").write_bytes(b"V2-EDITED")
+        r_tpl = mgr.run_backup_now(force=False, settings=cfg, db_path=db_file, templates_dir=tpl_dir)
+        assert r_tpl["status"] == "uploaded"
+        assert r_tpl["pruned"] == 1
 
         # Modify DB -> force=False should upload new version and prune old zip to keep retention_count=1
         conn2 = sqlite3.connect(str(db_file))
@@ -123,7 +149,7 @@ def test_r2_manager_dedup_and_retention_pruning(tmp_path: Path):
         conn2.commit()
         conn2.close()
 
-        r3 = mgr.run_backup_now(force=False, settings=cfg, db_path=db_file)
+        r3 = mgr.run_backup_now(force=False, settings=cfg, db_path=db_file, templates_dir=tpl_dir)
         assert r3["status"] == "uploaded"
         assert r3["pruned"] == 1
         zip_keys = [k for k in store if k.endswith(".zip")]
@@ -133,6 +159,7 @@ def test_r2_manager_dedup_and_retention_pruning(tmp_path: Path):
 
 def test_backup_settings_routes_and_trigger_filter():
     assert _should_trigger_r2_backup("/pos/checkout/json", "POST", 200) is True
+    assert _should_trigger_r2_backup("/templates/1/edit", "POST", 200) is True
     assert _should_trigger_r2_backup("/pos/scan", "POST", 200) is False
     assert _should_trigger_r2_backup("/pos/cart/version", "GET", 200) is False
     assert _should_trigger_r2_backup("/settings/backup/now", "POST", 303) is False
