@@ -22,3 +22,4 @@ shopbridge.db
 misc/
 implementation_plan.md
 data/job_11_all_pages.json
+data/*.lock
