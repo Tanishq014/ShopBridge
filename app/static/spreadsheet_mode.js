@@ -1666,50 +1666,29 @@ document.addEventListener('DOMContentLoaded', () => {
                         : null;
                     if (billingEl && billingVal !== null) billingEl.value = billingVal;
 
-                    // Force save the exact padded Code into the draft so BarTender receives the padded code
-                    const draftPayload = {
-                        template_id: tid ? parseInt(tid, 10) : null,
-                        billing_item: billingVal,
-                        purchase_rate: parseFloat(tr.querySelector('input[data-field="purchase_rate"]')?.value) || null,
-                        mrp: mrp > 0 ? mrp : null,
-                        selling_price: sell,
-                        supplier_product_code: cleanCode,
-                        manual_overrides: JSON.stringify(printOverrides)
-                    };
-                    await fetch(`/receiving/items/${itemId}/draft`, {
-                        method: 'PUT',
-                        headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify(draftPayload)
-                    });
-
-                    const priceRes = await fetch(`/receiving/items/${itemId}/price`, {
+                    // Save draft overrides, confirm pricing, and print in one roundtrip
+                    const rateNum = tr.querySelector('input[data-field="purchase_rate"]')?.value
+                        ? parseFloat(tr.querySelector('input[data-field="purchase_rate"]').value)
+                        : null;
+                    const res = await fetch(`/receiving/items/${itemId}/confirm-and-print`, {
                         method: 'POST',
                         headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({ 
-                          landing_price: tr.querySelector('input[data-field="purchase_rate"]')?.value ? parseFloat(tr.querySelector('input[data-field="purchase_rate"]').value) : null,
-                          mrp: mrp > 0 ? mrp : null,
-                          selling_price: sell,
-                          template_id: tid ? parseInt(tid, 10) : null
-                        })
-                    });
-                    
-                    if (!priceRes.ok) {
-                        const err = await priceRes.json();
-                        throw new Error(err.detail || "Pricing confirmation failed");
-                    }
-                    
-                    const res = await fetch(`/receiving/items/${itemId}/print`, {
-                        method: 'POST',
-                        headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({ 
+                        body: JSON.stringify({
+                            template_id: tid ? parseInt(tid, 10) : null,
+                            billing_item: billingVal,
+                            purchase_rate: rateNum,
+                            landing_price: rateNum,
+                            mrp: mrp > 0 ? mrp : null,
+                            selling_price: sell,
+                            supplier_product_code: cleanCode,
+                            manual_overrides: JSON.stringify(printOverrides),
                             copies: copies,
                             force_reprint: true,
-                            template_id: tid ? parseInt(tid, 10) : null 
                         })
                     });
-                    
+
                     if (!res.ok) {
-                        const err = await res.json();
+                        const err = await res.json().catch(() => ({}));
                         throw new Error(err.detail || "Print failed");
                     }
                     const printedItem = await res.json();
@@ -1878,36 +1857,49 @@ document.addEventListener('DOMContentLoaded', () => {
         };
 
         window.gridPendingSaves = window.gridPendingSaves || new Map();
-        
-        const savePromise = fetch(`/receiving/items/${itemId}/draft`, {
-            method: 'PUT',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(payload)
-        }).then(async res => {
-            if (!res.ok) throw new Error();
-            input.classList.remove('saving');
-            const data = await res.json();
-            
-            if (data.tally_status) {
-                tr.setAttribute('data-tally-status', data.tally_status);
-                updateGridRowTallyBadge(tr, data.received_qty, tr.getAttribute('data-expected-qty'), data.tally_status);
-            }
-            if (data.pricing_status) tr.setAttribute('data-pricing-status', data.pricing_status);
+        window.gridDraftSeq = window.gridDraftSeq || new Map();
+        const draftSeq = (window.gridDraftSeq.get(itemId) || 0) + 1;
+        window.gridDraftSeq.set(itemId, draftSeq);
 
-            tr.querySelectorAll('.dynamic-cell').forEach(inp => {
-                const fName = inp.getAttribute('data-dynamic-field');
-                if (data.dynamic_fields && data.dynamic_fields[fName] && data.dynamic_fields[fName].missing) {
-                    inp.classList.add('missing-field');
-                } else {
-                    inp.classList.remove('missing-field');
+        const prevPromise = window.gridPendingSaves.get(itemId) || Promise.resolve();
+        const savePromise = prevPromise
+            .catch(() => {})
+            .then(async () => {
+                const res = await fetch(`/receiving/items/${itemId}/draft`, {
+                    method: 'PUT',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(payload)
+                });
+                if (!res.ok) throw new Error();
+                if (window.gridDraftSeq.get(itemId) !== draftSeq) {
+                    return;
+                }
+                input.classList.remove('saving');
+                const data = await res.json();
+
+                if (data.tally_status) {
+                    tr.setAttribute('data-tally-status', data.tally_status);
+                    updateGridRowTallyBadge(tr, data.received_qty, tr.getAttribute('data-expected-qty'), data.tally_status);
+                }
+                if (data.pricing_status) tr.setAttribute('data-pricing-status', data.pricing_status);
+
+                tr.querySelectorAll('.dynamic-cell').forEach(inp => {
+                    const fName = inp.getAttribute('data-dynamic-field');
+                    if (data.dynamic_fields && data.dynamic_fields[fName] && data.dynamic_fields[fName].missing) {
+                        inp.classList.add('missing-field');
+                    } else {
+                        inp.classList.remove('missing-field');
+                    }
+                });
+            })
+            .catch(() => {
+                if (window.gridDraftSeq.get(itemId) === draftSeq) {
+                    input.classList.remove('saving');
+                    input.classList.add('error');
+                    if (typeof window.showToast === 'function') window.showToast('Save failed', 'error');
                 }
             });
-        }).catch(err => {
-            input.classList.remove('saving');
-            input.classList.add('error');
-            if (typeof window.showToast === 'function') window.showToast('Save failed', 'error');
-        });
-        
+
         window.gridPendingSaves.set(itemId, savePromise);
         try {
             await savePromise;

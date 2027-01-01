@@ -284,12 +284,13 @@ def get_grid_data(session_id: int, template_id: int | None = None, db: Session =
     if not session:
         raise HTTPException(status_code=404, detail="Session not found")
         
-    from app.services.workflow.label_draft_service import resolve_draft
+    from app.services.workflow.label_draft_service import resolve_drafts_batch
     
     grid_rows = []
     sorted_items = sorted(session.items, key=lambda x: (x.source_page_number or 0, x.bill_row_number or 0, x.id))
+    drafts_by_item = resolve_drafts_batch(db, sorted_items, template_id_override=template_id)
     for item in sorted_items:
-        draft = resolve_draft(db, item, template_id_override=template_id)
+        draft = drafts_by_item[item.id]
         
         # Flatten draft fields into a dict
         dynamic_fields = {}
@@ -501,19 +502,28 @@ def match_family_endpoint(item_id: int, data: MatchFamilyRequest, db: Session = 
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
 
+from pydantic import BaseModel
 from app.schemas import UpdateDraftRequest
 from app.services.workflow.label_draft_service import resolve_draft
 
-@router.put("/items/{item_id}/draft", response_model=ReceivingItemRead)
-def update_draft_endpoint(item_id: int, data: UpdateDraftRequest, db: Session = Depends(get_db)):
-    item = db.get(ReceivingItem, item_id)
-    if not item:
-        raise HTTPException(status_code=404, detail="Item not found")
-        
-    if data.template_id is not None:
-        item.template_id = data.template_id
-        
-        # Update Supplier Invoice Profile
+
+class ConfirmAndPrintRequest(BaseModel):
+    template_id: int | None = None
+    billing_item: str | None = None
+    purchase_rate: Decimal | None = None
+    landing_price: Decimal | None = None
+    mrp: Decimal | None = None
+    selling_price: Decimal
+    supplier_product_code: str | None = None
+    manual_overrides: str | None = None
+    manual_barcode: str | None = None
+    copies: int = 1
+    force_reprint: bool = False
+
+
+def _apply_draft_fields(db: Session, item: ReceivingItem, update_data: dict) -> None:
+    if update_data.get("template_id") is not None:
+        item.template_id = update_data["template_id"]
         if item.session and item.session.supplier:
             supplier = item.session.supplier
             import json
@@ -521,43 +531,39 @@ def update_draft_endpoint(item_id: int, data: UpdateDraftRequest, db: Session = 
             if supplier.invoice_profile:
                 try:
                     profile = json.loads(supplier.invoice_profile)
-                except:
+                except Exception:
                     pass
-            profile["preferred_template_id"] = data.template_id
+            profile["preferred_template_id"] = update_data["template_id"]
             profile["last_used_at"] = str(datetime.now(timezone.utc).replace(tzinfo=None))
             supplier.invoice_profile = json.dumps(profile)
             db.add(supplier)
-    update_data = data.model_dump(exclude_unset=True)
+
     if "billing_item" in update_data:
         from app.services.workflow.label_draft_service import format_billing_item_title_case
         item.billing_item = format_billing_item_title_case(update_data["billing_item"])
-        
-    if "manual_overrides" in update_data:
+
+    if "manual_overrides" in update_data and update_data["manual_overrides"] is not None:
         from app.services.workflow.form_state_service import parse_extra_field_values
         import json
+        raw_overrides = update_data["manual_overrides"]
         try:
             current = parse_extra_field_values(item.manual_overrides)
-            new_overrides = parse_extra_field_values(data.manual_overrides)
+            new_overrides = parse_extra_field_values(raw_overrides)
             current.update(new_overrides)
             item.manual_overrides = json.dumps(current)
         except Exception:
-            item.manual_overrides = data.manual_overrides
-            
+            item.manual_overrides = raw_overrides
+
     if "mrp" in update_data:
         item.mrp = update_data["mrp"]
-        
     if "purchase_rate" in update_data:
         item.purchase_rate = update_data["purchase_rate"]
-        
     if "landing_price" in update_data:
         item.landing_price = update_data["landing_price"]
-        
     if "selling_price" in update_data:
         item.confirmed_selling_price = update_data["selling_price"]
-        
     if "supplier_product_code" in update_data:
         item.supplier_product_code = update_data["supplier_product_code"]
-        
     if "received_qty" in update_data:
         if update_data["received_qty"] is not None and update_data["received_qty"] < 0:
             raise HTTPException(status_code=400, detail="Received quantity cannot be negative")
@@ -566,19 +572,19 @@ def update_draft_endpoint(item_id: int, data: UpdateDraftRequest, db: Session = 
             item.tally_status = "UNVERIFIED"
         elif item.expected_qty is not None:
             item.tally_status = "VERIFIED" if item.received_qty == item.expected_qty else "MISMATCH"
-        
+
+
+@router.put("/items/{item_id}/draft", response_model=ReceivingItemRead)
+def update_draft_endpoint(item_id: int, data: UpdateDraftRequest, db: Session = Depends(get_db)):
+    item = db.get(ReceivingItem, item_id)
+    if not item:
+        raise HTTPException(status_code=404, detail="Item not found")
+
+    update_data = data.model_dump(exclude_unset=True)
+    _apply_draft_fields(db, item, update_data)
     db.add(item)
     db.commit()
     db.refresh(item)
-    
-    if "received_qty" in update_data and update_data["received_qty"] is not None:
-        if item.session and item.session.status == "RECEIVING":
-            from app.services.receiving_service import tally_item
-            try:
-                item = tally_item(db, item.id, update_data["received_qty"])
-            except Exception:
-                pass # Ignore tally errors in draft save
-            
     return item
 
 @router.get("/items/{item_id}/draft_status")
@@ -617,6 +623,55 @@ def print_label_endpoint(item_id: int, data: PrintLabelRequest, db: Session = De
             data.copies, 
             force_reprint=data.force_reprint, 
             template_id=data.template_id
+        )
+        if item.label_status == "FAILED":
+            raise HTTPException(status_code=500, detail="Print job failed. Check printer connection and logs.")
+        return item
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@router.post("/items/{item_id}/confirm-and-print", response_model=ReceivingItemRead)
+def confirm_and_print_endpoint(item_id: int, data: ConfirmAndPrintRequest, db: Session = Depends(get_db)):
+    """Save draft overrides, confirm pricing, and print/queue label in a single request."""
+    item = db.get(ReceivingItem, item_id)
+    if not item:
+        raise HTTPException(status_code=404, detail="Item not found")
+
+    update_data = data.model_dump(exclude_unset=True)
+    draft_keys = {
+        "template_id",
+        "billing_item",
+        "manual_overrides",
+        "mrp",
+        "purchase_rate",
+        "landing_price",
+        "selling_price",
+        "supplier_product_code",
+    }
+    draft_updates = {k: v for k, v in update_data.items() if k in draft_keys}
+    if draft_updates:
+        _apply_draft_fields(db, item, draft_updates)
+        db.add(item)
+        db.commit()
+        db.refresh(item)
+
+    try:
+        item = confirm_item_pricing(
+            db,
+            item_id,
+            data.landing_price,
+            data.mrp,
+            data.selling_price,
+            data.manual_barcode or "",
+            template_id=data.template_id,
+        )
+        item = queue_print_item(
+            db,
+            item_id,
+            data.copies,
+            force_reprint=data.force_reprint,
+            template_id=data.template_id,
         )
         if item.label_status == "FAILED":
             raise HTTPException(status_code=500, detail="Print job failed. Check printer connection and logs.")

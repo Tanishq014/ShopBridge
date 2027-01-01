@@ -15,6 +15,25 @@ from app.routes import families, pos, print_jobs, sales, scan, tally, templates 
 from app.services.backup_service import backup_manager
 
 
+def recover_interrupted_extraction_jobs(db) -> int:
+    """Mark any ExtractionJob still in PENDING/PROCESSING across restarts as FAILED."""
+    from sqlalchemy import select
+    from app.models import ExtractionJob
+
+    now_utc = datetime.now(timezone.utc).replace(tzinfo=None)
+    stale_jobs = db.scalars(
+        select(ExtractionJob).where(ExtractionJob.status.in_(["PENDING", "PROCESSING"]))
+    ).all()
+    if not stale_jobs:
+        return 0
+    for j in stale_jobs:
+        j.status = "FAILED"
+        j.error = "Extraction interrupted by server restart. Please retry."
+        j.completed_at = now_utc
+    db.commit()
+    return len(stale_jobs)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     init_db()
@@ -45,6 +64,10 @@ async def lifespan(app: FastAPI):
             db.execute(PosCart.__table__.delete().where(PosCart.id.in_(stale_cart_ids)))
             db.commit()
             logging.info(f"Purged {len(stale_cart_ids)} discarded/checked-out POS carts on startup.")
+
+        recovered = recover_interrupted_extraction_jobs(db)
+        if recovered:
+            logging.warning(f"Marked {recovered} interrupted AI extraction job(s) as FAILED on startup.")
     except Exception as e:
         logging.error(f"Failed to auto-delete old bills on startup: {e}")
         db.rollback()

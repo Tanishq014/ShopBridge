@@ -3,7 +3,7 @@ from __future__ import annotations
 from decimal import Decimal
 
 from sqlalchemy import func, select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, joinedload
 
 from app.models import LabelVariant, ProductFamily, TemplateMaster
 from app.services.workflow.form_state_service import parse_extra_field_values
@@ -80,6 +80,7 @@ def find_exact_variant(
     query = (
         select(LabelVariant)
         .join(ProductFamily)
+        .options(joinedload(LabelVariant.family), joinedload(LabelVariant.template))
         .where(LabelVariant.status == "active")
         .where(func.lower(LabelVariant.item_display_name) == item_display_name.strip().lower())
         .where(ProductFamily.category == category)
@@ -89,7 +90,7 @@ def find_exact_variant(
     required = set(required_fields)
 
     for candidate in candidates:
-        if mrp is not None and not same_money(candidate.mrp, mrp):
+        if not same_money(candidate.mrp, mrp):
             continue
         if selling_price is not None:
             if not same_money(candidate.selling_price, selling_price):
@@ -103,20 +104,27 @@ def find_exact_variant(
             continue
         if family_name.strip() and not same_text(candidate.family.family_name, family_name):
             continue
-        if "brand" in required and brand.strip() and not same_text(candidate.brand, brand):
+        if "brand" in required and not same_text(candidate.brand, brand):
             continue
-        if ("article" in required or "article_no" in required) and article_no.strip() and not same_text(candidate.article_no, article_no):
+        if ("article" in required or "article_no" in required) and not same_text(candidate.article_no, article_no):
             continue
-        if "size" in required and size.strip() and not same_text(candidate.size, size):
+        if "size" in required and not same_text(candidate.size, size):
             continue
-        if "batch_no" in required and batch_no.strip() and not same_text(candidate.batch_no, batch_no):
+        if "batch_no" in required and not same_text(candidate.batch_no, batch_no):
             continue
-        if "expiry" in required and expiry.strip() and not same_text(candidate.expiry, expiry):
+        if "expiry" in required and not same_text(candidate.expiry, expiry):
             continue
         candidate_extras = parse_extra_field_values(candidate.extra_field_values)
+        standard_fields = {
+            "barcode", "brand", "item_display_name", "design", "family_name",
+            "article", "article_no", "size", "batch_no", "expiry",
+            "mrp", "selling_price", "rate", "coded_price", "code", "price_code",
+        }
+        custom_required = {f for f in required if f not in standard_fields}
         extra_mismatch = False
-        for field_name, field_value in extra_field_values.items():
-            if field_name in required and field_value.strip() and not same_text(candidate_extras.get(field_name), field_value):
+        for field_name in custom_required | set(extra_field_values.keys()):
+            val = extra_field_values.get(field_name, "")
+            if field_name in required and not same_text(candidate_extras.get(field_name), val):
                 extra_mismatch = True
                 break
         if extra_mismatch:

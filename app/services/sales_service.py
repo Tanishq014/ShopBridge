@@ -246,11 +246,10 @@ def save_sale_edit_cart(
         parsed_date = _parse_bill_date(bill_date)
         buyer = _clean_buyer_name(buyer_name)
 
-        for existing_item in list(sale.items):
-            db.delete(existing_item)
+        sale.items.clear()
         db.flush()
 
-        sale.items = sale_items
+        sale.items.extend(sale_items)
         sale.subtotal = money(subtotal)
         sale.total = money(subtotal)
         sale.payment_mode = payment

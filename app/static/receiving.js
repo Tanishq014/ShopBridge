@@ -184,24 +184,58 @@ async function confirmUpload(sessionId) {
 }
 
 async function pollExtractionStatus(sessionId, extractBtn, originalText) {
+    if (extractionPollInterval) {
+        clearInterval(extractionPollInterval);
+    }
+    const startedAt = Date.now();
+    const maxWaitMs = 5 * 60 * 1000;
+    let consecutiveErrors = 0;
+
+    function stopWithError(message) {
+        clearInterval(extractionPollInterval);
+        extractionPollInterval = null;
+        if (typeof showToast === 'function') {
+            showToast(message, 'error');
+        } else {
+            alert(message);
+        }
+        if (extractBtn) {
+            extractBtn.innerHTML = originalText;
+            extractBtn.disabled = false;
+        }
+    }
+
     extractionPollInterval = setInterval(async () => {
+        if (Date.now() - startedAt > maxWaitMs) {
+            stopWithError("AI Extraction timed out. Please retry.");
+            return;
+        }
         try {
-            const response = await fetch(`/receiving/${sessionId}/extraction_status`);
-            if (!response.ok) return;
+            const response = await fetch(`/receiving/${sessionId}/extraction_status`, { cache: 'no-store' });
+            if (!response.ok) {
+                consecutiveErrors += 1;
+                if (consecutiveErrors >= 10) {
+                    stopWithError("Lost connection while waiting for AI Extraction.");
+                }
+                return;
+            }
+            consecutiveErrors = 0;
             const data = await response.json();
-            
+
             if (data.status === 'COMPLETED') {
                 clearInterval(extractionPollInterval);
+                extractionPollInterval = null;
                 extractBtn.innerHTML = '✅ Done! Reloading...';
                 setTimeout(() => window.location.reload(), 500);
-            } else if (data.status === 'FAILED') {
-                clearInterval(extractionPollInterval);
-                alert("AI Extraction failed: " + (data.error || "Unknown error"));
-                extractBtn.innerHTML = originalText;
-                extractBtn.disabled = false;
+            } else if (data.status === 'FAILED' || data.status === 'NOT_FOUND') {
+                stopWithError("AI Extraction failed: " + (data.error || "Please retry."));
             }
         } catch (e) {
             console.error("Polling error", e);
+            consecutiveErrors += 1;
+            if (consecutiveErrors >= 10) {
+                stopWithError("Network error while waiting for AI Extraction.");
+            }
         }
     }, 2000);
 }
@@ -210,19 +244,6 @@ document.addEventListener('DOMContentLoaded', () => {
   const searchInput = document.getElementById('receiving-search');
   const filterTabs = document.querySelectorAll('.filter-tab');
   const itemRows = document.querySelectorAll('.item-row');
-  
-  // Ctrl+F override
-  document.addEventListener('keydown', (e) => {
-      if ((e.ctrlKey || e.metaKey) && e.key === 'f') {
-          if (searchInput) {
-              e.preventDefault();
-              if (document.activeElement !== searchInput) {
-                  searchInput.focus();
-                  searchInput.select();
-              }
-          }
-      }
-  });
 
   const progressVerified = document.getElementById('progress-verified');
   const progressTotal = document.getElementById('progress-total');
@@ -1432,35 +1453,18 @@ document.addEventListener('DOMContentLoaded', () => {
           manualOverrides['coded_price'] = coded.toUpperCase();
       }
       
-      await fetch(`/receiving/items/${currentItemId}/draft`, {
-          method: 'PUT',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ 
-              template_id: parsedTid,
-              supplier_product_code: rawCode || null,
-              manual_overrides: JSON.stringify(manualOverrides) 
-          })
-      });
-      
-      const priceRes = await fetch(`/receiving/items/${currentItemId}/price`, {
+      const printRes = await fetch(`/receiving/items/${currentItemId}/confirm-and-print`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ 
+        body: JSON.stringify({
+          template_id: parsedTid,
           landing_price: landing ? parseFloat(landing) : null,
           mrp: mrp ? parseFloat(mrp) : null,
           selling_price: parseFloat(selling),
-          template_id: parsedTid
-        })
-      });
-      if (!priceRes.ok) throw new Error((await priceRes.json()).detail);
-      
-      const printRes = await fetch(`/receiving/items/${currentItemId}/print`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ 
-          copies: parseInt(copies),
+          supplier_product_code: rawCode || null,
+          manual_overrides: JSON.stringify(manualOverrides),
+          copies: parseInt(copies, 10),
           force_reprint: isReprint,
-          template_id: parsedTid
         })
       });
       if (!printRes.ok) throw new Error((await printRes.json()).detail);

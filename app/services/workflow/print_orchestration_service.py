@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.models import LabelVariant, PrintJob, TemplateMaster
@@ -11,6 +12,7 @@ from app.services.barcode_service import (
     barcode_exists,
     is_narrow_epl_template,
     normalize_barcode,
+    variant_creation_lock,
 )
 from app.services.field_config import field_label, parse_required_fields
 from app.services.price_code_service import extract_price_code_candidates, generate_coded_price
@@ -210,131 +212,147 @@ def process_new_stock_print(db: Session, data: PrintNewStockInput) -> PrintNewSt
     if missing_fields:
         raise WorkflowPrintError("Required for selected template: " + ", ".join(missing_fields))
 
-    exact_variant = None
     workflow_mode = data.workflow_mode
-    if not data.force_new_barcode:
-        exact_variant = find_exact_variant(
-            db,
-            category=final_category,
-            template=template,
-            required_fields=required_fields,
-            family_name=final_family_name,
-            item_display_name=item_name_value,
-            brand=brand_value,
-            article_no=article_value,
-            size=size_value,
-            batch_no=batch_value,
-            expiry=expiry_value,
-            extra_field_values=extra_values,
-            mrp=mrp_value,
-            selling_price=selling,
-            coded_price=coded,
-        )
-        if exact_variant:
-            source_variant = exact_variant
-            workflow_mode = "print"
+    extra_formatted = format_extra_field_values(extra_values)
 
-    family = find_or_create_family(
-        db=db,
-        category=final_category,
-        family_id=int_or_none(data.family_id),
-        family_name=final_family_name,
-        item_display_name=item_name_value,
-    )
-
-    details_changed = label_details_changed(
-        source_variant,
-        category=final_category,
-        family_name=final_family_name,
-        template=template,
-        brand=brand_value,
-        item_display_name=item_name_value,
-        article_no=article_value,
-        size=size_value,
-        batch_no=batch_value,
-        expiry=expiry_value,
-        extra_field_values=extra_values,
-        mrp=mrp_value,
-        selling_price=selling,
-        coded_price=coded,
-    )
-    explicit_new_barcode = data.force_new_barcode or workflow_mode == "duplicate"
-    create_new_barcode = (
-        source_variant is None
-        or explicit_new_barcode
-        or (details_changed and workflow_mode != "update_existing")
-    )
-    update_existing = source_variant is not None and not create_new_barcode
-
-    if update_existing:
-        variant = source_variant
-        requested_barcode = data.barcode.strip()
-        if data.manual_barcode_override and requested_barcode and requested_barcode != variant.barcode:
-            try:
-                variant.barcode = assign_barcode(
+    with variant_creation_lock:
+        for attempt in range(5):
+            exact_variant = None
+            if not data.force_new_barcode:
+                exact_variant = find_exact_variant(
                     db,
-                    requested_barcode,
-                    exclude_variant_id=variant.id,
+                    category=final_category,
                     template=template,
+                    required_fields=required_fields,
+                    family_name=final_family_name,
+                    item_display_name=item_name_value,
+                    brand=brand_value,
+                    article_no=article_value,
+                    size=size_value,
+                    batch_no=batch_value,
+                    expiry=expiry_value,
+                    extra_field_values=extra_values,
+                    mrp=mrp_value,
+                    selling_price=selling,
+                    coded_price=coded,
                 )
-            except ValueError as exc:
-                raise WorkflowPrintError(str(exc)) from exc
-    else:
-        requested_barcode = data.barcode
-        length_override = None
-        if (
-            source_variant
-            and details_changed
-            and not data.manual_barcode_override
-            and normalize_barcode(requested_barcode) == normalize_barcode(source_variant.barcode)
-        ):
-            requested_barcode = ""
-        if (
-            not data.manual_barcode_override
-            and not source_variant
-            and is_narrow_epl_template(template)
-            and len(normalize_barcode(requested_barcode)) > 7
-        ):
-            requested_barcode = ""
-            length_override = _barcode_length(template)
-        if (
-            not data.manual_barcode_override
-            and requested_barcode.strip()
-            and barcode_exists(db, normalize_barcode(requested_barcode))
-        ):
-            requested_barcode = ""
-        try:
-            final_barcode = assign_barcode(
-                db,
-                requested_barcode,
-                template=template,
-                length_override=length_override,
-            )
-        except ValueError as exc:
-            raise WorkflowPrintError(str(exc)) from exc
-        variant = LabelVariant(
-            barcode=final_barcode,
-            family_id=family.id,
-            item_display_name=item_name_value,
-        )
+                if exact_variant:
+                    source_variant = exact_variant
+                    workflow_mode = "print"
 
-    variant.family_id = family.id
-    variant.brand = brand_value or None
-    variant.item_display_name = item_name_value
-    variant.article_no = article_value or None
-    variant.size = size_value or None
-    variant.batch_no = batch_value or None
-    variant.expiry = expiry_value or None
-    variant.mrp = mrp_value
-    variant.selling_price = selling
-    variant.coded_price = coded or None
-    variant.billing_price_missing = billing_price_missing
-    variant.extra_field_values = format_extra_field_values(extra_values)
-    variant.template_id = template.id
-    variant.status = "active"
-    db.add(variant)
-    db.commit()
-    db.refresh(variant)
+            family = find_or_create_family(
+                db=db,
+                category=final_category,
+                family_id=int_or_none(data.family_id),
+                family_name=final_family_name,
+                item_display_name=item_name_value,
+            )
+
+            details_changed = label_details_changed(
+                source_variant,
+                category=final_category,
+                family_name=final_family_name,
+                template=template,
+                brand=brand_value,
+                item_display_name=item_name_value,
+                article_no=article_value,
+                size=size_value,
+                batch_no=batch_value,
+                expiry=expiry_value,
+                extra_field_values=extra_values,
+                mrp=mrp_value,
+                selling_price=selling,
+                coded_price=coded,
+            )
+            explicit_new_barcode = data.force_new_barcode or workflow_mode == "duplicate"
+            create_new_barcode = (
+                source_variant is None
+                or explicit_new_barcode
+                or (details_changed and workflow_mode != "update_existing")
+            )
+            update_existing = source_variant is not None and not create_new_barcode
+
+            if update_existing:
+                variant = source_variant
+                requested_barcode = data.barcode.strip()
+                if data.manual_barcode_override and requested_barcode and requested_barcode != variant.barcode:
+                    try:
+                        variant.barcode = assign_barcode(
+                            db,
+                            requested_barcode,
+                            exclude_variant_id=variant.id,
+                            template=template,
+                        )
+                    except ValueError as exc:
+                        raise WorkflowPrintError(str(exc)) from exc
+            else:
+                requested_barcode = data.barcode
+                length_override = None
+                if (
+                    source_variant
+                    and details_changed
+                    and not data.manual_barcode_override
+                    and normalize_barcode(requested_barcode) == normalize_barcode(source_variant.barcode)
+                ):
+                    requested_barcode = ""
+                if (
+                    not data.manual_barcode_override
+                    and not source_variant
+                    and is_narrow_epl_template(template)
+                    and len(normalize_barcode(requested_barcode)) > 7
+                ):
+                    requested_barcode = ""
+                    length_override = _barcode_length(template)
+                if (
+                    not data.manual_barcode_override
+                    and requested_barcode.strip()
+                    and barcode_exists(db, normalize_barcode(requested_barcode))
+                ):
+                    requested_barcode = ""
+                try:
+                    final_barcode = assign_barcode(
+                        db,
+                        requested_barcode,
+                        template=template,
+                        length_override=length_override,
+                    )
+                except ValueError as exc:
+                    raise WorkflowPrintError(str(exc)) from exc
+                variant = LabelVariant(
+                    barcode=final_barcode,
+                    family_id=family.id,
+                    item_display_name=item_name_value,
+                )
+
+            variant.family_id = family.id
+            variant.brand = brand_value or None
+            variant.item_display_name = item_name_value
+            variant.article_no = article_value or None
+            variant.size = size_value or None
+            variant.batch_no = batch_value or None
+            variant.expiry = expiry_value or None
+            variant.mrp = mrp_value
+            variant.selling_price = selling
+            variant.coded_price = coded or None
+            variant.billing_price_missing = billing_price_missing
+            variant.extra_field_values = extra_formatted
+            variant.template_id = template.id
+            variant.status = "active"
+            db.add(variant)
+            try:
+                db.commit()
+                db.refresh(variant)
+                break
+            except IntegrityError as exc:
+                db.rollback()
+                if data.manual_barcode_override and data.barcode.strip():
+                    raise WorkflowPrintError(f"Barcode already exists: {normalize_barcode(data.barcode)}") from exc
+                if attempt >= 4:
+                    raise WorkflowPrintError("Could not save unique barcode. Please retry.") from exc
+                if data.existing_variant_id:
+                    source_variant = db.get(LabelVariant, int_or_none(data.existing_variant_id))
+                else:
+                    source_variant = None
 
     try:
         job = create_print_job(db, variant, template, copies)

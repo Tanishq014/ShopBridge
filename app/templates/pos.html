@@ -394,6 +394,43 @@
       return now.toISOString().slice(0, 16);
     }
 
+    function clearBillMetaDrafts() {
+      state.buyerNameDraft = "";
+      if (buyerNameInput) buyerNameInput.value = "";
+      setBillDateDraft();
+    }
+
+    function openReceiptFallback(saleId) {
+      const popup = window.open(`/sales/${saleId}/receipt?auto_print=1`, "_blank");
+      if (popup && !popup.closed) {
+        return;
+      }
+      // Browser popup blocker blocked async window.open; print silently via hidden same-origin iframe
+      const existingFrame = document.getElementById("posPrintFallbackFrame");
+      if (existingFrame) existingFrame.remove();
+      const iframe = document.createElement("iframe");
+      iframe.id = "posPrintFallbackFrame";
+      iframe.style.cssText = "position:fixed;right:0;bottom:0;width:0;height:0;border:0;visibility:hidden;";
+      iframe.src = `/sales/${saleId}/receipt?hide_buttons=1`;
+      iframe.addEventListener("load", () => {
+        const prevActive = document.activeElement;
+        try {
+          iframe.contentWindow?.print();
+        } catch (err) {
+          console.error("[Fallback Print] Failed:", err);
+        }
+        if (document.activeElement === iframe || !document.activeElement || document.activeElement === document.body) {
+          if (prevActive && prevActive !== iframe && typeof prevActive.focus === "function" && document.contains(prevActive)) {
+            prevActive.focus({preventScroll: true});
+          } else {
+            focusItemInput(false);
+          }
+        }
+        window.setTimeout(() => iframe.remove(), 30000);
+      }, { once: true });
+      document.body.appendChild(iframe);
+    }
+
     function setBillDateDraft(value = "") {
       state.billDateDraft = value || currentLocalDateTimeValue();
       state.billDateManuallyModified = Boolean(value);
@@ -440,10 +477,7 @@
         }
         return document.activeElement === searchInput;
       };
-      if (document.activeElement !== searchInput) {
-        searchInput.focus({preventScroll: true});
-      }
-      window.requestAnimationFrame(applyFocus);
+      applyFocus();
       return applyFocus;
     }
 
@@ -596,7 +630,11 @@
           event.preventDefault();
           finish(false);
         };
-        const onClose = () => finish(modal.returnValue === "yes");
+        const onClose = () => {
+          // Ignore stale queued 'close' events from a previous showModal() session after reopening
+          if (modal.open) return;
+          finish(modal.returnValue === "yes");
+        };
         const onKeydown = event => {
           if (event.repeat) {
             return;
@@ -869,11 +907,15 @@
       return list;
     }
 
-    function refreshSearchCatalog() {
-      if (!state.searchCatalogPromise) {
-        state.searchCatalogPromise = fetch("/pos/search/catalog", {cache: "no-store"})
+    function refreshSearchCatalog(force = false) {
+      if (force || !state.searchCatalogPromise) {
+        const reqSeq = (state._catalogReqSeq = (state._catalogReqSeq || 0) + 1);
+        const reqPromise = fetch("/pos/search/catalog", {cache: "no-store"})
           .then(response => response.ok ? response.json() : Promise.reject(new Error("Could not load item list.")))
           .then(data => {
+            if (state._catalogReqSeq !== reqSeq) {
+              return state.searchCatalog || [];
+            }
             state.searchCatalog = rebuildCatalogIndex(data.items || []);
             if (data.catalog_version) {
               state.catalogVersion = data.catalog_version;
@@ -881,8 +923,11 @@
             return state.searchCatalog;
           })
           .finally(() => {
-            state.searchCatalogPromise = null;
+            if (state.searchCatalogPromise === reqPromise) {
+              state.searchCatalogPromise = null;
+            }
           });
+        state.searchCatalogPromise = reqPromise;
       }
       return state.searchCatalogPromise;
     }
@@ -1535,6 +1580,7 @@
           throw new Error(data.message || "Could not hold bill.");
         }
         setPreviewState(false, null);
+        clearBillMetaDrafts();
         renderCart(data.cart);
         state.billNavIndex = -1;
         state.heldSelectionActive = false;
@@ -1634,6 +1680,7 @@
           state.heldSelectionActive = false;
           history.replaceState({}, document.title, window.location.pathname);
           setPreviewState(false, null);
+          clearBillMetaDrafts();
           renderCart(data.cart);
           await loadBillNavItems();
           setStatus("Open bill discarded.", "success");
@@ -1707,7 +1754,7 @@
     }
     async function confirmLeaveDirtySaleEdit() {
       if (state.cart.cart_mode === "sale_edit" && state.loadedSaleDirty) {
-        return await handleCtrlAQuickAction();
+        return await handleCtrlAQuickAction({ allowDuringBillNav: true });
       }
       return true;
     }
@@ -1741,6 +1788,7 @@
 
         state.loadedSaleDirty = false;
         setPreviewState(false, null);
+        clearBillMetaDrafts();
         renderCart(data.cart);
         return true;
       }
@@ -1755,6 +1803,7 @@
           return false;
         }
 
+        clearBillMetaDrafts();
         renderCart(data.cart);
         state.billNavIndex = -1;
         state.heldSelectionActive = false;
@@ -2601,6 +2650,8 @@
       const realId = serverItem.id;
       entry.realId = realId;
       state.optimisticResolvedIds.set(tempId, realId);
+      state.optimisticReverseIds = state.optimisticReverseIds || new Map();
+      state.optimisticReverseIds.set(String(realId), tempId);
       state.optimisticEntries.delete(tempId);
 
       const items = state.cart && Array.isArray(state.cart.items) ? state.cart.items : [];
@@ -2732,7 +2783,7 @@
         const rate = Number.parseFloat(String(values.rate ?? "").trim());
         if (Number.isFinite(rate)) {
           item.selling_price = rate.toFixed(2);
-          item.missing_price = rate <= 0;
+          item.missing_price = rate < 0;
         }
       } else if (fieldName === "mrp") {
         const mrp = Number.parseFloat(String(values.mrp ?? "").trim());
@@ -2859,9 +2910,14 @@
       bumpCartSyncEpoch();
       markOptimisticFieldDirty(itemId, fieldName);
       const key = lineSaveKey(itemId, fieldName);
-      const previousSave = state.pendingLineSaves.get(key) || Promise.resolve(true);
+      const aliasTempId = state.optimisticReverseIds ? state.optimisticReverseIds.get(String(itemId)) : null;
+      const aliasPending = aliasTempId ? state.pendingLineSaves.get(lineSaveKey(aliasTempId, fieldName)) : null;
+      const previousSave = Promise.all([
+        (state.pendingLineSaves.get(key) || Promise.resolve(true)).catch(() => false),
+        (aliasPending || Promise.resolve(true)).catch(() => false),
+      ]);
       let savePromise;
-      savePromise = previousSave.catch(() => false).then(async () => {
+      savePromise = previousSave.then(async () => {
         const targetId = await waitForOptimisticRealId(itemId);
         if (!targetId) {
           return false;
@@ -3766,11 +3822,37 @@
 
     async function addBarcode(barcode, allowMissingPrice = true, playAudio = true, keepFocus = false, variantId = null, catalogItem = null) {
       const clean = (barcode || "").trim();
+      if (clean === "*SAVE-PRINT*" || clean === "SAVE-PRINT") {
+        const hasItems = state.cart && state.cart.items && state.cart.items.length > 0;
+        if (!hasItems && state.barcodeQueueDepth === 0) {
+          if (searchInput.value.trim().toUpperCase() === clean.toUpperCase()) {
+            searchInput.value = "";
+          }
+          setStatus("No active bill to save.", "info");
+          focusItemInput(false);
+          return false;
+        }
+        if (searchInput.value.trim().toUpperCase() === clean.toUpperCase()) {
+          searchInput.value = "";
+        }
+        focusItemInput(false);
+        return checkoutNow({
+          silentAfterSave: true,
+          skipConfirm: true,
+          printAfterSave: true,
+        });
+      }
+
       const resolvedCatalogItem = catalogItem || (
         clean && clean !== "SAVE-PRINT" && clean !== "*SAVE-PRINT*" && state.exactBarcodeMap
           ? state.exactBarcodeMap.get(clean.toUpperCase())
           : null
       );
+
+      if (clean && searchInput.value.trim().toUpperCase() === clean.toUpperCase()) {
+        searchInput.value = "";
+        state.lastAcceptedSearchInput = "";
+      }
 
       let optimisticOp = null;
       if (resolvedCatalogItem && (allowMissingPrice || !resolvedCatalogItem.missing_price) && confirmLoadedSaleEdit()) {
@@ -3926,11 +4008,9 @@
           }
         }
         markLoadedSaleDirty();
-        if (searchInput.value.trim().toUpperCase() === clean.toUpperCase()) {
-          searchInput.value = "";
-          state.lastAcceptedSearchInput = "";
+        if (!searchInput.value.trim()) {
+          closeSuggestions(true);
         }
-        closeSuggestions(true);
         const actionText = data.status === "updated" ? `Updated Qty to ${data.item.qty} for:` : "Added:";
         setStatus(`${actionText} ${data.item.billing_item || data.item.item_name || clean} - ${money(data.item.selling_price)}`, "success");
         if (!optimisticOp) {
@@ -4252,14 +4332,14 @@
                      setStatus("Bill finalized. " + (resData.message || "Receipt sent to printer."), "success");
                    } else {
                      console.warn("[Direct Print] Not ok, fallback. Error:", resData.error);
-                     window.open(`/sales/${data.sale_id}/receipt?auto_print=1`, "_blank");
-                     setStatus("Bill finalized successfully.", "success");
+                     openReceiptFallback(data.sale_id);
+                     setStatus("Bill finalized. Printing receipt...", "success");
                    }
                  })
                  .catch(err => {
                    console.error("[Direct Print] Fetch error:", err);
-                   window.open(`/sales/${data.sale_id}/receipt?auto_print=1`, "_blank");
-                   setStatus("Bill finalized successfully.", "success");
+                   openReceiptFallback(data.sale_id);
+                   setStatus("Bill finalized. Printing receipt...", "success");
                  });
              } else {
                setStatus("Bill finalized. Started a new bill.", "success");
@@ -4459,8 +4539,10 @@
       await handleCtrlAQuickAction();
     });
 
-    async function handleCtrlAQuickAction() {
-      if (state.billNavBusy || state.checkoutSubmitting) return;
+    async function handleCtrlAQuickAction({ allowDuringBillNav = false } = {}) {
+      if ((!allowDuringBillNav && state.billNavBusy) || state.checkoutSubmitting || state.ctrlAModalOpen) return;
+      state.ctrlAModalOpen = true;
+      try {
       if (!await saveFocusedLineInput()) return;
       const hasItems = state.cart && state.cart.items && state.cart.items.length > 0;
       if (!hasItems) {
@@ -4635,9 +4717,7 @@
         ctrlAModal.addEventListener("close", onClose);
         document.addEventListener("keydown", onKeyDown, true);
         ctrlAModal.showModal();
-        window.requestAnimationFrame(() => {
-          ctrlAModal.querySelector('button[value="save_print"]')?.focus();
-        });
+        ctrlAModal.querySelector('button[value="save_print"]')?.focus({preventScroll: true});
       });
 
       if (!action || action === "cancel") {
@@ -4696,6 +4776,9 @@
         }
         focusItemInput(false);
         return true;
+      }
+      } finally {
+        state.ctrlAModalOpen = false;
       }
     }
 
@@ -5016,12 +5099,15 @@
           body: formData,
         });
         if (response.url && response.url.includes("error=")) {
-          setStatus("Item already exists or name missing.", "error");
+          const msg = response.url.includes("already+exists")
+            ? "An item with that exact name already exists (use a new item name to reassign aliases)."
+            : "Item name is required.";
+          setStatus(msg, "error");
         } else {
           addTallyModal?.close();
           setStatus("Tally Item added successfully.", "success");
           form.reset();
-          refreshSearchCatalog().catch(() => {});
+          refreshSearchCatalog(true).catch(() => {});
           focusItemInput(false);
         }
       } catch (err) {

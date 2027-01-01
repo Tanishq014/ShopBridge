@@ -1070,7 +1070,7 @@ def pos_search(q: str = Query("", max_length=120), db: Session = Depends(get_db)
         .limit(40)
     ).scalars().all()
 
-    def tally_rank(item: TallyItem) -> tuple[int, str]:
+    def tally_rank(item: TallyItem) -> tuple[int, int, str]:
         name_lower = (item.name or "").lower()
         alias_list = [a.strip().lower() for a in (item.aliases or "").replace("|", ",").split(",") if a.strip() and a.strip().lower() != name_lower]
 
@@ -1079,14 +1079,15 @@ def pos_search(q: str = Query("", max_length=120), db: Session = Depends(get_db)
 
         starts = name_lower.startswith(lowered)
         alias_starts = any(a.startswith(lowered) for a in alias_list)
+        newest_tiebreak = -(item.id or 0)
         if exact_alias:
-            return (0, name_lower)
+            return (0, newest_tiebreak, name_lower)
         elif exact_name:
-            return (1, name_lower)
+            return (1, newest_tiebreak, name_lower)
         elif starts or alias_starts:
-            return (2, name_lower)
+            return (2, newest_tiebreak, name_lower)
         else:
-            return (3, name_lower)
+            return (3, newest_tiebreak, name_lower)
 
     tally_items.sort(key=tally_rank)
     tally_results = []
@@ -1207,7 +1208,8 @@ def _pos_checkout_json_sync(payload: dict, db: Session):
             payment = "cash"
     else:
         upi_vpa = ""
-        payment = "cash"
+        if payment not in ALLOWED_PAYMENT_MODES or payment == "upi":
+            payment = "cash"
 
     if payment not in ALLOWED_PAYMENT_MODES:
         return _json_error("Choose Cash, UPI, or Card payment.", status_code=400, status="invalid_payment")
@@ -1642,10 +1644,10 @@ def decrease_pos_item(item_id: int, db: Session = Depends(get_db)):
     if isinstance(item, JSONResponse):
         return item
     cart = item.cart
-    if (item.qty or 1) <= 1:
+    if item.qty == 1:
         db.delete(item)
     else:
-        item.qty = (item.qty or 1) - 1
+        item.qty = (item.qty if item.qty is not None else 1) - 1
         db.add(item)
     db.commit()
     return _cart_payload(db, cart)

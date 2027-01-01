@@ -97,6 +97,8 @@
     let selectedVariantSnapshot = null;
     let autoMatchVariantId = "";
     let barcodeGenerationPending = false;
+    let barcodeRequestSeq = 0;
+    let previewRequestSeq = 0;
     let allowFormSubmit = false;
     let printSubmissionPending = false;
     let customInputByField = {};
@@ -1310,7 +1312,8 @@
     }
 
     async function requestGeneratedBarcode(force) {
-      if (barcodeGenerationPending || !templateSelect.value) {
+      const requestedTemplateId = String(templateSelect.value || "");
+      if (!requestedTemplateId) {
         return;
       }
       if (!force && String(fields.barcode.value || "").trim()) {
@@ -1322,11 +1325,12 @@
         return;
       }
 
+      const reqSeq = ++barcodeRequestSeq;
       barcodeGenerationPending = true;
       regenerateBarcodeButton.disabled = true;
       try {
         const payload = new FormData();
-        payload.append("template_id", templateSelect.value);
+        payload.append("template_id", requestedTemplateId);
         const response = await fetch("/new-stock/generate-barcode", {
           method: "POST",
           body: payload
@@ -1336,14 +1340,27 @@
           throw new Error(data.error || "Could not generate barcode.");
         }
         const data = await response.json();
+        if (reqSeq !== barcodeRequestSeq || String(templateSelect.value || "") !== requestedTemplateId) {
+          return;
+        }
+        if (Boolean(existingVariantId.value) && workflowMode.value !== "new_barcode") {
+          return;
+        }
+        if (!force && String(fields.barcode.value || "").trim()) {
+          return;
+        }
         fields.barcode.value = data.barcode || "";
         refreshBarcodeControls();
         updatePreview();
       } catch (error) {
-        fields.barcode.placeholder = error.message || "Could not generate barcode";
+        if (reqSeq === barcodeRequestSeq) {
+          fields.barcode.placeholder = error.message || "Could not generate barcode";
+        }
       } finally {
-        barcodeGenerationPending = false;
-        regenerateBarcodeButton.disabled = false;
+        if (reqSeq === barcodeRequestSeq) {
+          barcodeGenerationPending = false;
+          regenerateBarcodeButton.disabled = false;
+        }
       }
     }
 
@@ -1727,6 +1744,7 @@
     }
 
     function showCachedTemplatePreview() {
+      previewRequestSeq += 1;
       revokeActualPreviewObjectUrl();
       actualPreviewIsGenerated = false;
       actualPreviewError.hidden = true;
@@ -1757,6 +1775,8 @@
       if (!template || actualPreviewButton.disabled) {
         return;
       }
+      const reqSeq = ++previewRequestSeq;
+      const requestedTemplateId = String(template.id);
 
       actualPreviewButton.disabled = true;
       actualPreviewButton.textContent = "Generating...";
@@ -1784,6 +1804,9 @@
         }
 
         const blob = await response.blob();
+        if (reqSeq !== previewRequestSeq || String(templateSelect.value || "") !== requestedTemplateId) {
+          return;
+        }
         if (!blob.type.startsWith("image/")) {
           throw new Error("BarTender did not return an image preview.");
         }
@@ -1794,12 +1817,17 @@
         simulatedPreview.hidden = true;
         actualPreviewIsGenerated = true;
       } catch (error) {
+        if (reqSeq !== previewRequestSeq) {
+          return;
+        }
         showCachedTemplatePreview();
         actualPreviewError.textContent = error.message || "Could not generate actual preview.";
         actualPreviewError.hidden = false;
       } finally {
-        actualPreviewButton.textContent = "Actual Preview";
-        actualPreviewButton.disabled = !(selectedTemplate() && selectedTemplatePathExists() && requiredFieldSet().size > 0);
+        if (reqSeq === previewRequestSeq) {
+          actualPreviewButton.textContent = "Actual Preview";
+          actualPreviewButton.disabled = !(selectedTemplate() && selectedTemplatePathExists() && requiredFieldSet().size > 0);
+        }
       }
     }
 

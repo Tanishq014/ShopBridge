@@ -1,10 +1,14 @@
 from __future__ import annotations
 
+from decimal import Decimal
+import json
+
 from sqlalchemy import select, desc
-from sqlalchemy.orm import Session
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session, joinedload
 
 from app.models import LabelVariant, ProductFamily, TemplateMaster
-from app.services.barcode_service import assign_barcode
+from app.services.barcode_service import assign_barcode, normalize_barcode, variant_creation_lock
 from app.services.workflow.validation_service import label_details_changed
 from app.services.workflow.label_draft_service import LabelDraft, draft_to_persistence_adapter
 
@@ -63,69 +67,78 @@ def resolve_variant_for_receiving(
     if not core_fields.get("coded_price") and core_fields.get("selling_price"):
         core_fields["coded_price"] = generate_coded_price(core_fields["selling_price"]) or ""
     
-    # 2. Search for exact matches across ALL families that share this name
-    matched_families = db.scalars(
-        select(ProductFamily)
-        .where(ProductFamily.family_name.ilike(clean_billing))
-    ).all()
-    
-    if matched_families:
-        family_ids = [f.id for f in matched_families]
-        all_candidates = db.scalars(
-            select(LabelVariant)
-            .where(LabelVariant.family_id.in_(family_ids))
-            .order_by(desc(LabelVariant.id))
-        ).all()
-        
-        template = db.get(TemplateMaster, draft.template_id) if draft.template_id else None
-        
-        for candidate in all_candidates:
-            changed = label_details_changed(
-                candidate,
-                category=candidate.family.category or "", # Ignore category changes for identity match if same family name
-                family_name=candidate.family.family_name,
-                template=template,
-                brand=core_fields["brand"],
+    # 2. Search and create/reuse deterministically under variant_creation_lock
+    extra_json = json.dumps(normalized_extra) if normalized_extra else None
+    with variant_creation_lock:
+        for attempt in range(5):
+            matched_families = db.scalars(
+                select(ProductFamily)
+                .where(ProductFamily.family_name.ilike(clean_billing))
+            ).all()
+
+            if matched_families:
+                family_ids = [f.id for f in matched_families]
+                all_candidates = db.scalars(
+                    select(LabelVariant)
+                    .options(joinedload(LabelVariant.family), joinedload(LabelVariant.template))
+                    .where(LabelVariant.family_id.in_(family_ids))
+                    .order_by(desc(LabelVariant.id))
+                ).all()
+
+                template = db.get(TemplateMaster, draft.template_id) if draft.template_id else None
+
+                for candidate in all_candidates:
+                    changed = label_details_changed(
+                        candidate,
+                        category=candidate.family.category or "", # Ignore category changes for identity match if same family name
+                        family_name=candidate.family.family_name,
+                        template=template,
+                        brand=core_fields["brand"],
+                        item_display_name=core_fields["item_display_name"],
+                        article_no=core_fields["article_no"],
+                        size=core_fields["size"],
+                        batch_no=core_fields["batch_no"],
+                        expiry=core_fields["expiry"],
+                        extra_field_values=normalized_extra,
+                        mrp=core_fields["mrp"],
+                        selling_price=core_fields["selling_price"],
+                        coded_price=core_fields["coded_price"],
+                    )
+                    if not changed:
+                        return candidate
+
+            # 3. No match found -> pick highest-ID family (or create) & assign barcode
+            family = _resolve_family_for_billing_item(db, clean_billing)
+            template = db.get(TemplateMaster, draft.template_id) if draft.template_id else None
+
+            try:
+                final_barcode = assign_barcode(db, manual_barcode.strip(), template=template)
+            except ValueError as exc:
+                raise ValueError(str(exc)) from exc
+
+            new_variant = LabelVariant(
+                barcode=final_barcode,
+                family_id=family.id,
                 item_display_name=core_fields["item_display_name"],
-                article_no=core_fields["article_no"],
-                size=core_fields["size"],
-                batch_no=core_fields["batch_no"],
-                expiry=core_fields["expiry"],
-                extra_field_values=normalized_extra,
+                brand=core_fields["brand"] or None,
+                article_no=core_fields["article_no"] or None,
+                size=core_fields["size"] or None,
+                batch_no=core_fields["batch_no"] or None,
+                expiry=core_fields["expiry"] or None,
                 mrp=core_fields["mrp"],
                 selling_price=core_fields["selling_price"],
-                coded_price=core_fields["coded_price"],
+                coded_price=core_fields["coded_price"] or None,
+                extra_field_values=extra_json,
+                template_id=template.id if template else None,
+                status="active"
             )
-            if not changed:
-                return candidate
-                
-    # 3. If no match found, deterministically pick the family with highest ID (or create one)
-    family = _resolve_family_for_billing_item(db, clean_billing)
-    template = db.get(TemplateMaster, draft.template_id) if draft.template_id else None
-    
-    # Create new barcode and variant
-    try:
-        final_barcode = assign_barcode(db, manual_barcode.strip(), template=template)
-    except ValueError as exc:
-        raise ValueError(str(exc)) from exc
-
-    import json
-    new_variant = LabelVariant(
-        barcode=final_barcode,
-        family_id=family.id,
-        item_display_name=core_fields["item_display_name"],
-        brand=core_fields["brand"] or None,
-        article_no=core_fields["article_no"] or None,
-        size=core_fields["size"] or None,
-        batch_no=core_fields["batch_no"] or None,
-        expiry=core_fields["expiry"] or None,
-        mrp=core_fields["mrp"],
-        selling_price=core_fields["selling_price"],
-        coded_price=core_fields["coded_price"] or None,
-        extra_field_values=json.dumps(normalized_extra) if normalized_extra else None,
-        template_id=template.id if template else None,
-        status="active"
-    )
-    db.add(new_variant)
-    db.flush()
-    return new_variant
+            db.add(new_variant)
+            try:
+                db.flush()
+                return new_variant
+            except IntegrityError as exc:
+                db.rollback()
+                if manual_barcode.strip():
+                    raise ValueError(f"Barcode already exists: {normalize_barcode(manual_barcode)}") from exc
+                if attempt >= 4:
+                    raise ValueError("Could not generate a unique barcode; please retry.") from exc

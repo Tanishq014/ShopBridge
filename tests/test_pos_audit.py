@@ -617,3 +617,184 @@ def test_pos_html_contains_fast_scan_and_valid_js():
     ):
         assert marker in html
     assert html.count("window.confirm(") <= 1  # fallback inside askTallyConfirm only
+
+
+def test_add_tally_item_reassigns_alias_and_rejects_duplicate_name(db_session):
+    suffix = uuid.uuid4().hex[:6]
+    shared_alias = f"k_{suffix}"
+    keep_alias = f"keep_{suffix}"
+    old_name = f"Old Tally {suffix}".title()
+    new_name = f"New Tally {suffix}".title()
+
+    old_item = TallyItem(
+        name=old_name,
+        normalized_name=old_name.lower(),
+        aliases=f"{shared_alias}, {keep_alias}",
+        source="manual",
+    )
+    db_session.add(old_item)
+    db_session.commit()
+    db_session.refresh(old_item)
+
+    client = TestClient(app)
+    created_ids = [old_item.id]
+    try:
+        # Adding a new item with the same alias transfers that alias onto the new item
+        r_new = client.post(
+            "/sales/add-tally-item",
+            data={"name": new_name, "aliases": f"{shared_alias}, extra_{suffix}"},
+            follow_redirects=False,
+        )
+        assert r_new.status_code == 303
+        assert "added=1" in r_new.headers["location"]
+
+        db_session.expire_all()
+        refreshed_old = db_session.get(TallyItem, old_item.id)
+        new_item = db_session.scalar(select(TallyItem).where(TallyItem.normalized_name == new_name.lower()))
+        assert new_item is not None
+        created_ids.append(new_item.id)
+
+        assert shared_alias not in (refreshed_old.aliases or "").lower()
+        assert keep_alias in (refreshed_old.aliases or "").lower()
+        assert shared_alias in (new_item.aliases or "").lower()
+
+        search_res = client.get("/pos/search", params={"q": shared_alias}).json()
+        exact_tally_names = [
+            it["name"] for it in search_res["items"] if it.get("result_type") == "tally_item" and it.get("exact_match")
+        ]
+        assert exact_tally_names == [new_name]
+
+        cat_items = client.get("/pos/search/catalog").json()["items"]
+        alias_owners = [
+            it["name"]
+            for it in cat_items
+            if it.get("result_type") == "tally_item" and shared_alias in [a.lower() for a in (it.get("aliases") or [])]
+        ]
+        assert alias_owners == [new_name]
+
+        # Duplicate exact name stays blocked cleanly with an error redirect
+        r_dup = client.post(
+            "/sales/add-tally-item",
+            data={"name": old_name, "aliases": f"other_{suffix}"},
+            follow_redirects=False,
+        )
+        assert r_dup.status_code == 303
+        assert "error=Item+already+exists" in r_dup.headers["location"]
+    finally:
+        for tid in created_ids:
+            row = db_session.get(TallyItem, tid)
+            if row:
+                db_session.delete(row)
+        db_session.commit()
+
+
+def test_decrease_negative_return_qty_and_card_checkout_and_pos_save_print_guards(db_session):
+    cart = PosCart(status="active", cart_mode="normal")
+    db_session.add(cart)
+    db_session.commit()
+    db_session.refresh(cart)
+
+    family = ProductFamily(family_name="Return Guard Item", category="General")
+    db_session.add(family)
+    db_session.commit()
+
+    unique_barcode = f"RTN_{uuid.uuid4().hex[:6].upper()}"
+    variant = LabelVariant(
+        family_id=family.id,
+        barcode=unique_barcode,
+        item_display_name="Return Guard Item",
+        selling_price=Decimal("50.00"),
+        mrp=Decimal("60.00"),
+        status="active",
+    )
+    db_session.add(variant)
+    db_session.commit()
+
+    line = PosCartItem(
+        cart_id=cart.id,
+        variant_id=variant.id,
+        qty=-1,
+        unit_price=Decimal("50.00"),
+        rate_snapshot=Decimal("50.00"),
+        mrp_snapshot=Decimal("60.00"),
+        item_name_snapshot="Return Guard Item",
+        barcode_snapshot=unique_barcode,
+        source_type="barcode",
+    )
+    db_session.add(line)
+    db_session.commit()
+    db_session.refresh(line)
+
+    client = TestClient(app)
+    created_sale_id = None
+    try:
+        dec_res = decrease_pos_item(line.id, db_session)
+        assert len(dec_res["items"]) == 1
+        assert dec_res["items"][0]["qty"] == -2
+
+        # Add positive line so total is positive and checkout with card payment_mode
+        pos_line = PosCartItem(
+            cart_id=cart.id,
+            variant_id=variant.id,
+            qty=3,
+            unit_price=Decimal("50.00"),
+            rate_snapshot=Decimal("50.00"),
+            mrp_snapshot=Decimal("60.00"),
+            item_name_snapshot="Return Guard Item",
+            barcode_snapshot=unique_barcode,
+            source_type="barcode",
+        )
+        db_session.add(pos_line)
+        db_session.commit()
+
+        chk = client.post("/pos/checkout/json", json={"payment_mode": "card"})
+        assert chk.status_code == 200
+        chk_data = chk.json()
+        assert chk_data["ok"] is True
+        created_sale_id = chk_data["sale_id"]
+
+        db_session.expire_all()
+        sale = db_session.get(Sale, created_sale_id)
+        assert sale is not None
+        assert sale.payment_mode == "card"
+
+        pos_html = client.get("/pos").text
+        for marker in ("openReceiptFallback", "clearBillMetaDrafts", "allowDuringBillNav", "optimisticReverseIds"):
+            assert marker in pos_html
+
+        # Verify editing an existing sale via sale_edit + POST /pos/checkout/json replaces SaleItems cleanly
+        load_edit = client.post(f"/pos/cart/load-sale/{created_sale_id}/edit")
+        assert load_edit.status_code == 200
+        edit_cart_id = load_edit.json()["cart"]["cart_id"]
+        edit_item_id = load_edit.json()["cart"]["items"][0]["id"]
+        upd = client.post(f"/pos/cart/items/{edit_item_id}/update", json={"qty": 5, "selling_price": "55.00"})
+        assert upd.status_code == 200
+        save_edit = client.post("/pos/checkout/json", json={"buyer_name": "EDITED BUYER"})
+        assert save_edit.status_code == 200
+        assert save_edit.json()["ok"] is True
+        assert save_edit.json()["sale_id"] == created_sale_id
+
+        db_session.expire_all()
+        edited_sale = db_session.get(Sale, created_sale_id)
+        assert edited_sale is not None
+        assert edited_sale.buyer_name == "EDITED BUYER"
+        assert len(edited_sale.items) == 2
+        assert edited_sale.items[0].qty == 5
+    finally:
+        edit_c = db_session.query(PosCart).filter(PosCart.source_sale_id == created_sale_id).all() if created_sale_id else []
+        for ec in edit_c:
+            db_session.delete(ec)
+        if created_sale_id:
+            s = db_session.get(Sale, created_sale_id)
+            if s:
+                db_session.delete(s)
+        c = db_session.get(PosCart, cart.id)
+        if c:
+            db_session.delete(c)
+        v = db_session.get(LabelVariant, variant.id)
+        if v:
+            db_session.delete(v)
+        f = db_session.get(ProductFamily, family.id)
+        if f:
+            db_session.delete(f)
+        db_session.commit()

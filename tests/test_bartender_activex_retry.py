@@ -648,3 +648,350 @@ def test_receiving_refresh_fields_ctrl_f_and_template_barcode_info(monkeypatch, 
         app.dependency_overrides.pop(get_db, None)
         db.close()
 
+
+def test_find_exact_variant_does_not_reuse_when_cleared_and_selling_price_stays_required(monkeypatch, tmp_path):
+    from decimal import Decimal
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+    from app.db import Base
+    from app.models import LabelVariant, ProductFamily, TemplateMaster
+    from app.services.workflow.item_service import find_exact_variant
+    from app.services.workflow.print_orchestration_service import (
+        PrintNewStockInput,
+        WorkflowPrintError,
+        process_new_stock_print,
+    )
+
+    engine = create_engine("sqlite:///:memory:")
+    Base.metadata.create_all(bind=engine)
+    Session = sessionmaker(bind=engine)
+    db = Session()
+    try:
+        btw = tmp_path / "req.btw"
+        btw.write_text("dummy", encoding="utf-8")
+        tpl = TemplateMaster(
+            template_id="REQ_FIELDS_TEST",
+            template_name="Req Test",
+            bartender_file_path=str(btw),
+            required_fields="barcode,item_display_name,size,mrp,selling_price,coded_price,shade",
+            active_status=True,
+        )
+        fam = ProductFamily(family_name="Lipstick", category="cosmetics", active_status=True)
+        db.add_all([tpl, fam])
+        db.commit()
+        db.refresh(tpl)
+        db.refresh(fam)
+
+        existing = LabelVariant(
+            barcode="BRCLR1",
+            family_id=fam.id,
+            item_display_name="Lipstick Matte",
+            size="L",
+            mrp=Decimal("100.00"),
+            selling_price=Decimal("80.00"),
+            coded_price="AX",
+            extra_field_values='{"shade": "Red"}',
+            template_id=tpl.id,
+            status="active",
+        )
+        db.add(existing)
+        db.commit()
+
+        # Cleared MRP must NOT match existing MRP=100 variant
+        assert find_exact_variant(
+            db,
+            category="cosmetics",
+            template=tpl,
+            required_fields=["barcode", "item_display_name", "size", "mrp", "selling_price", "coded_price", "shade"],
+            family_name="Lipstick",
+            item_display_name="Lipstick Matte",
+            brand="",
+            article_no="",
+            size="L",
+            batch_no="",
+            expiry="",
+            extra_field_values={"shade": "Red"},
+            mrp=None,
+            selling_price=Decimal("80.00"),
+            coded_price="AX",
+        ) is None
+
+        # Cleared Size must NOT match existing Size='L' variant
+        assert find_exact_variant(
+            db,
+            category="cosmetics",
+            template=tpl,
+            required_fields=["barcode", "item_display_name", "size", "mrp", "selling_price", "coded_price", "shade"],
+            family_name="Lipstick",
+            item_display_name="Lipstick Matte",
+            brand="",
+            article_no="",
+            size="",
+            batch_no="",
+            expiry="",
+            extra_field_values={"shade": "Red"},
+            mrp=Decimal("100.00"),
+            selling_price=Decimal("80.00"),
+            coded_price="AX",
+        ) is None
+
+        # Cleared custom field ('shade') must NOT match existing shade='Red' variant
+        assert find_exact_variant(
+            db,
+            category="cosmetics",
+            template=tpl,
+            required_fields=["barcode", "item_display_name", "size", "mrp", "selling_price", "coded_price", "shade"],
+            family_name="Lipstick",
+            item_display_name="Lipstick Matte",
+            brand="",
+            article_no="",
+            size="L",
+            batch_no="",
+            expiry="",
+            extra_field_values={},
+            mrp=Decimal("100.00"),
+            selling_price=Decimal("80.00"),
+            coded_price="AX",
+        ) is None
+
+        # Identical values still reuse existing variant cleanly
+        matched = find_exact_variant(
+            db,
+            category="cosmetics",
+            template=tpl,
+            required_fields=["barcode", "item_display_name", "size", "mrp", "selling_price", "coded_price", "shade"],
+            family_name="Lipstick",
+            item_display_name="Lipstick Matte",
+            brand="",
+            article_no="",
+            size="L",
+            batch_no="",
+            expiry="",
+            extra_field_values={"shade": "Red"},
+            mrp=Decimal("100.00"),
+            selling_price=Decimal("80.00"),
+            coded_price="AX",
+        )
+        assert matched is not None and matched.id == existing.id
+
+        # Selling price must remain strictly required even if print_without_billing_price is True
+        with pytest.raises(WorkflowPrintError, match="Code cannot be decoded"):
+            process_new_stock_print(
+                db,
+                PrintNewStockInput(
+                    workflow_mode="print",
+                    existing_variant_id="",
+                    family_id="",
+                    family_name="Lipstick",
+                    category="cosmetics",
+                    barcode="",
+                    brand="",
+                    item_display_name="Lipstick Matte",
+                    article_no="",
+                    size="L",
+                    batch_no="",
+                    expiry="",
+                    mrp="100",
+                    selling_price="",
+                    coded_price="",
+                    extra_field_values='{"shade": "Red"}',
+                    selected_price_code_key="",
+                    print_without_billing_price=True,
+                    force_new_barcode=False,
+                    template_id=tpl.id,
+                    copies=1,
+                    manual_barcode_override=False,
+                ),
+            )
+    finally:
+        db.close()
+
+
+def test_concurrent_print_race_and_integrity_retry(monkeypatch, tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from sqlalchemy import create_engine, select
+    from sqlalchemy.orm import sessionmaker
+    from sqlalchemy.pool import StaticPool
+    from app.db import Base
+    from app.models import LabelVariant, TemplateMaster
+    from app.services.workflow.print_orchestration_service import PrintNewStockInput, process_new_stock_print
+
+    engine = create_engine(
+        "sqlite:///:memory:",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    Base.metadata.create_all(bind=engine)
+    Session = sessionmaker(bind=engine)
+
+    btw = tmp_path / "concurrent.btw"
+    btw.write_text("dummy", encoding="utf-8")
+    with Session() as db:
+        tpl = TemplateMaster(
+            template_id="CONC_TEST",
+            template_name="Concurrent Test",
+            bartender_file_path=str(btw),
+            required_fields="barcode,mrp,selling_price,coded_price",
+            barcode_sample_value="123456",
+            active_status=True,
+        )
+        db.add(tpl)
+        db.commit()
+        tid = tpl.id
+
+    def fake_create_job(db_arg, variant, template, copies):
+        return SimpleNamespace(id=1, variant_id=variant.id, variant=variant, status="printed", error_message=None)
+
+    monkeypatch.setattr("app.services.workflow.print_orchestration_service.create_print_job", fake_create_job)
+
+    def _run_print():
+        with Session() as db:
+            res = process_new_stock_print(
+                db,
+                PrintNewStockInput(
+                    workflow_mode="print",
+                    existing_variant_id="",
+                    family_id="",
+                    family_name="Concurrent Kajal",
+                    category="cosmetics",
+                    barcode="",
+                    brand="",
+                    item_display_name="Concurrent Kajal",
+                    article_no="",
+                    size="",
+                    batch_no="",
+                    expiry="",
+                    mrp="150",
+                    selling_price="120",
+                    coded_price="AXP",
+                    extra_field_values="{}",
+                    selected_price_code_key="",
+                    print_without_billing_price=False,
+                    force_new_barcode=False,
+                    template_id=tid,
+                    copies=1,
+                    manual_barcode_override=False,
+                ),
+            )
+            return res.job.variant_id
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        v1, v2 = [f.result() for f in [pool.submit(_run_print), pool.submit(_run_print)]]
+
+    assert v1 == v2
+    with Session() as db:
+        variants = db.scalars(select(LabelVariant)).all()
+        assert len(variants) == 1
+
+
+def test_receiving_batch_drafts_confirm_and_print_and_stale_extraction_recovery(monkeypatch, tmp_path):
+    from fastapi.testclient import TestClient
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+    from sqlalchemy.pool import StaticPool
+    from app.db import Base, get_db
+    from app.main import app
+    from app.models import ExtractionJob, ReceivingItem, TemplateMaster
+    from app.schemas import ReceivingItemCreate, ReceivingSessionCreate
+    from app.services.receiving_service import create_receiving_item, create_receiving_session, get_or_create_supplier
+    from app.services.workflow.label_draft_service import resolve_draft, resolve_drafts_batch
+
+    engine = create_engine(
+        "sqlite:///:memory:",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    Base.metadata.create_all(bind=engine)
+    Session = sessionmaker(bind=engine)
+    db = Session()
+
+    btw = tmp_path / "rec_batch.btw"
+    btw.write_text("dummy", encoding="utf-8")
+    tpl = TemplateMaster(
+        template_id="REC_BATCH",
+        template_name="Rec Batch",
+        bartender_file_path=str(btw),
+        required_fields="barcode,mrp,selling_price,coded_price",
+        barcode_sample_value="12345",
+        active_status=True,
+    )
+    db.add(tpl)
+    db.commit()
+    db.refresh(tpl)
+
+    sup = get_or_create_supplier(db, "Batch Supplier")
+    sess = create_receiving_session(db, ReceivingSessionCreate(supplier_id=sup.id))
+    sess_id = sess.id
+    item1 = create_receiving_item(db, ReceivingItemCreate(session_id=sess_id, raw_description="Item 1", expected_qty=2))
+    item2 = create_receiving_item(db, ReceivingItemCreate(session_id=sess_id, raw_description="Item 2", expected_qty=3))
+
+    # Batch draft resolution matches single resolve_draft
+    batch = resolve_drafts_batch(db, [item1, item2], template_id_override=tpl.id)
+    assert set(batch.keys()) == {item1.id, item2.id}
+    assert len(batch[item1.id].fields) == len(resolve_draft(db, item1, template_id_override=tpl.id).fields)
+
+    def fake_process_print(db_arg, job, mode, show_bartender_window=False):
+        job.status = "printed"
+        db_arg.add(job)
+        db_arg.commit()
+        return job
+
+    monkeypatch.setattr(
+        "app.services.workflow.print_service.process_print_job",
+        fake_process_print,
+    )
+
+    def _override_db():
+        try:
+            yield db
+        finally:
+            pass
+
+    app.dependency_overrides[get_db] = _override_db
+    try:
+        client = TestClient(app)
+        cp_res = client.post(
+            f"/receiving/items/{item1.id}/confirm-and-print",
+            json={
+                "template_id": tpl.id,
+                "billing_item": "batch lipstick",
+                "purchase_rate": 60,
+                "landing_price": 60,
+                "mrp": 100,
+                "selling_price": 90,
+                "supplier_product_code": "AX",
+                "manual_overrides": '{"coded_price": "AX"}',
+                "copies": 2,
+                "force_reprint": True,
+            },
+        )
+        assert cp_res.status_code == 200
+        cp_data = cp_res.json()
+        assert cp_data["pricing_status"] == "CONFIRMED"
+        assert cp_data["label_status"] == "PRINTED"
+
+        # New Stock and Phone Print pages contain async request guards
+        ns_html = client.get("/new-stock").text
+        assert "barcodeRequestSeq" in ns_html and "previewRequestSeq" in ns_html
+        pp_html = client.get("/phone-print").text
+        assert "phonePreviewRequestSeq" in pp_html
+    finally:
+        app.dependency_overrides.pop(get_db, None)
+        db.close()
+
+    # Check startup recovery converts orphaned PENDING/PROCESSING jobs to FAILED cleanly
+    from app.main import recover_interrupted_extraction_jobs
+    with Session() as check_db:
+        job = ExtractionJob(session_id=sess_id, provider="Gemini", status="PROCESSING")
+        check_db.add(job)
+        check_db.commit()
+        jid = job.id
+
+    with Session() as check_db:
+        count = recover_interrupted_extraction_jobs(check_db)
+        assert count >= 1
+        recovered = check_db.get(ExtractionJob, jid)
+        assert recovered is not None and recovered.status == "FAILED"
+        assert "interrupted" in (recovered.error or "").lower()
+
+

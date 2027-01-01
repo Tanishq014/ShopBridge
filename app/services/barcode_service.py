@@ -3,6 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 import secrets
 import json
+import threading
 from typing import Any
 
 from sqlalchemy import select
@@ -12,6 +13,7 @@ from app.models import LabelVariant
 from app.services.settings_service import get_barcode_settings
 
 
+variant_creation_lock = threading.RLock()
 MAX_RANDOM_BARCODE_ATTEMPTS = 50
 NARROW_EPL_TEMPLATE_NAMES = {
     "r band.btw",
@@ -19,6 +21,10 @@ NARROW_EPL_TEMPLATE_NAMES = {
     "90 degree.btw",
     "small_1.btw",
     "small_2.btw",
+    "small 1.btw",
+    "small 2.btw",
+    "small1.btw",
+    "small2.btw",
 }
 
 

@@ -5,9 +5,8 @@ import re
 from dataclasses import dataclass
 from typing import Any
 
-from sqlalchemy import select, desc
-from sqlalchemy import text
-from sqlalchemy.orm import Session
+from sqlalchemy import select, desc, func
+from sqlalchemy.orm import Session, joinedload
 
 from app.models import ReceivingItem, TemplateMaster, LabelVariant, ProductFamily
 from app.services.settings_service import get_template_field_settings
@@ -131,74 +130,63 @@ def _variant_to_dict(variant: LabelVariant) -> dict[str, str]:
     return {normalize_field_name(k): str(v).strip() for k, v in d.items() if str(v).strip()}
 
 
-def resolve_draft(db: Session, item: ReceivingItem, template_id_override: int | None = None) -> LabelDraft:
-    tid = template_id_override or item.template_id
-    template = db.get(TemplateMaster, tid) if tid else None
-    
+def _build_draft_for_item(
+    item: ReceivingItem,
+    *,
+    template: TemplateMaster | None,
+    previous: dict[str, str],
+    template_field_settings: Any,
+) -> LabelDraft:
     if not template:
         return LabelDraft(template_id=None, ready=False, fields=[], manual_overrides={})
-        
+
     required_fields = parse_required_fields(template.required_fields)
     semantic_mappings = _get_semantic_mapping(template)
-    
+
     manual = parse_extra_field_values(item.manual_overrides)
     extracted = parse_extra_field_values(item.extracted_attributes)
-    previous = _find_safe_previous_context(db, item)
     defaults = parse_field_defaults(template.default_field_values)
-    
+
     fields = []
     ready = True
-    
-    # Pre-resolve pricing and billing info
+
     pricing_context = {}
     if item.mrp is not None:
         pricing_context["mrp"] = compact_money(item.mrp)
     if item.confirmed_selling_price is not None:
         pricing_context["selling_price"] = money(item.confirmed_selling_price)
         pricing_context["coded_price"] = generate_coded_price(item.confirmed_selling_price)
-        
+
     if item.billing_item:
         formatted_billing = format_billing_item_title_case(item.billing_item)
         pricing_context["billing_item"] = formatted_billing
         pricing_context["family_name"] = formatted_billing
-        
-        
-    template_field_settings = get_template_field_settings()
-    
+
     for t_field in required_fields:
         sem_field = semantic_mappings.get(t_field, t_field)
-        
+
         val = None
         source = "MISSING"
-        
-        # 1. MANUAL
+
         if sem_field in manual:
             val = manual[sem_field]
             source = "MANUAL"
-        # 2. PRICING / BILLING ITEM
         elif sem_field in pricing_context:
             val = pricing_context[sem_field]
             source = "PRICING"
-        # 3. EXTRACTED
         elif sem_field in extracted:
             val = extracted[sem_field]
             source = "AI"
-        # 4. PREVIOUS
         elif sem_field in previous and sem_field not in UNSAFE_INHERITANCE_FIELDS:
             val = previous[sem_field]
             source = "PREVIOUS"
-        # 5. DEFAULT
-        # Template sample/dummy values from BarTender files must NEVER contaminate invoice grid cells.
-        # The default_value is retained on DraftField for metadata/placeholder only.
-            
+
         is_strictly_required = not template_field_settings.is_optional(sem_field) and sem_field not in ["barcode", "coded_price"]
-        
-        # A field is considered missing if its final resolved value is empty
         is_empty = not val or not str(val).strip()
-        
+
         if is_empty and is_strictly_required:
             ready = False
-            
+
         fields.append(DraftField(
             template_field=t_field,
             semantic_field=sem_field,
@@ -208,13 +196,106 @@ def resolve_draft(db: Session, item: ReceivingItem, template_id_override: int | 
             missing=is_empty if is_strictly_required else False,
             default_value=defaults.get(t_field)
         ))
-        
+
     return LabelDraft(
         template_id=template.id,
         ready=ready,
         fields=fields,
         manual_overrides=manual
     )
+
+
+def resolve_draft(db: Session, item: ReceivingItem, template_id_override: int | None = None) -> LabelDraft:
+    tid = template_id_override or item.template_id
+    template = db.get(TemplateMaster, tid) if tid else None
+    if not template:
+        return LabelDraft(template_id=None, ready=False, fields=[], manual_overrides={})
+    previous = _find_safe_previous_context(db, item)
+    return _build_draft_for_item(
+        item,
+        template=template,
+        previous=previous,
+        template_field_settings=get_template_field_settings(),
+    )
+
+
+def resolve_drafts_batch(
+    db: Session,
+    items: list[ReceivingItem],
+    template_id_override: int | None = None,
+) -> dict[int, LabelDraft]:
+    """Resolve drafts for all items in a session using batched DB queries (no per-row N+1)."""
+    if not items:
+        return {}
+
+    template_ids = {tid for tid in (template_id_override or item.template_id for item in items) if tid}
+    templates_by_id: dict[int, TemplateMaster] = (
+        {
+            t.id: t
+            for t in db.scalars(select(TemplateMaster).where(TemplateMaster.id.in_(template_ids))).all()
+        }
+        if template_ids
+        else {}
+    )
+
+    matched_variant_ids = {item.matched_variant_id for item in items if item.matched_variant_id}
+    matched_variants_by_id: dict[int, LabelVariant] = (
+        {
+            v.id: v
+            for v in db.scalars(
+                select(LabelVariant)
+                .options(joinedload(LabelVariant.family))
+                .where(LabelVariant.id.in_(matched_variant_ids))
+            ).all()
+        }
+        if matched_variant_ids
+        else {}
+    )
+
+    billing_names = {
+        (item.billing_item or "").strip().lower()
+        for item in items
+        if not item.matched_variant_id and (item.billing_item or "").strip()
+    }
+    latest_variant_by_billing: dict[str, dict[str, str]] = {}
+    if billing_names:
+        families = db.scalars(
+            select(ProductFamily).where(func.lower(ProductFamily.family_name).in_(billing_names))
+        ).all()
+        if families:
+            family_name_by_id = {f.id: (f.family_name or "").strip().lower() for f in families}
+            family_ids = list(family_name_by_id.keys())
+            variants = db.scalars(
+                select(LabelVariant)
+                .options(joinedload(LabelVariant.family))
+                .where(LabelVariant.family_id.in_(family_ids))
+                .order_by(desc(LabelVariant.id))
+            ).all()
+            for v in variants:
+                bname = family_name_by_id.get(v.family_id, "")
+                if bname and bname not in latest_variant_by_billing:
+                    latest_variant_by_billing[bname] = _variant_to_dict(v)
+
+    settings = get_template_field_settings()
+    drafts: dict[int, LabelDraft] = {}
+    for item in items:
+        tid = template_id_override or item.template_id
+        template = templates_by_id.get(tid) if tid else None
+        if not template:
+            drafts[item.id] = LabelDraft(template_id=None, ready=False, fields=[], manual_overrides={})
+            continue
+        previous: dict[str, str] = {}
+        if item.matched_variant_id and item.matched_variant_id in matched_variants_by_id:
+            previous = _variant_to_dict(matched_variants_by_id[item.matched_variant_id])
+        elif item.billing_item:
+            previous = latest_variant_by_billing.get((item.billing_item or "").strip().lower(), {})
+        drafts[item.id] = _build_draft_for_item(
+            item,
+            template=template,
+            previous=previous,
+            template_field_settings=settings,
+        )
+    return drafts
 
 def draft_to_persistence_adapter(draft: LabelDraft, billing_item: str) -> tuple[dict[str, Any], dict[str, str]]:
     """

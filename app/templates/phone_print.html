@@ -744,6 +744,7 @@
     }
 
     function phoneShowCachedPreview() {
+      phonePreviewRequestSeq += 1;
       phoneRevokeActualPreviewObjectUrl();
       phoneActualPreviewIsGenerated = false;
       phonePreviewError.hidden = true;
@@ -772,10 +773,14 @@
       phonePreviewEmpty.hidden = false;
     }
 
+    let phonePreviewRequestSeq = 0;
+
     async function phoneGenerateActualPreview() {
       if (!phoneTemplateReady() || phoneActualPreviewButton.disabled) {
         return;
       }
+      const reqSeq = ++phonePreviewRequestSeq;
+      const requestedTemplateId = String(phoneTemplate.value || "");
       phoneSyncExtraValues();
       phoneActualPreviewButton.disabled = true;
       phoneActualPreviewButton.textContent = "Generating...";
@@ -801,6 +806,9 @@
           throw new Error(message);
         }
         const blob = await response.blob();
+        if (reqSeq !== phonePreviewRequestSeq || String(phoneTemplate.value || "") !== requestedTemplateId) {
+          return;
+        }
         if (!blob.type.startsWith("image/")) {
           throw new Error("BarTender did not return an image preview.");
         }
@@ -811,14 +819,19 @@
         phonePreviewEmpty.hidden = true;
         phoneActualPreviewIsGenerated = true;
       } catch (error) {
+        if (reqSeq !== phonePreviewRequestSeq) {
+          return;
+        }
         if (!phoneActualPreviewIsGenerated) {
           phoneShowCachedPreview();
         }
         phonePreviewError.textContent = error.message || "Could not generate actual preview.";
         phonePreviewError.hidden = false;
       } finally {
-        phoneActualPreviewButton.textContent = "Actual Preview";
-        phoneActualPreviewButton.disabled = !phoneTemplateReady();
+        if (reqSeq === phonePreviewRequestSeq) {
+          phoneActualPreviewButton.textContent = "Actual Preview";
+          phoneActualPreviewButton.disabled = !phoneTemplateReady();
+        }
       }
     }
 

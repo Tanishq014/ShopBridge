@@ -176,21 +176,63 @@ def add_tally_item(
     name = name.strip().title()
     if not name:
         return RedirectResponse(url="/sales?error=Name+is+required", status_code=303)
-    
+
     normalized = name.lower()
-    existing = db.scalar(select(TallyItem).where(TallyItem.normalized_name == normalized))
-    if existing:
-        return RedirectResponse(url="/sales?error=Item+already+exists", status_code=303)
-    
-    new_item = TallyItem(
-        name=name,
-        normalized_name=normalized,
-        aliases=", ".join(a.strip().lower() for a in aliases.split(",") if a.strip()),
-        source="manual"
+    raw_aliases = [
+        part.strip().lower()
+        for part in (aliases or "").replace("|", ",").split(",")
+        if part.strip() and part.strip().lower() != normalized
+    ]
+    clean_aliases = list(dict.fromkeys(raw_aliases))
+    formatted_aliases = ", ".join(clean_aliases)
+
+    existing = db.scalar(
+        select(TallyItem).where(
+            or_(TallyItem.normalized_name == normalized, func.lower(TallyItem.name) == normalized)
+        )
     )
-    db.add(new_item)
+    if existing and existing.active_status == "active":
+        return RedirectResponse(url="/sales?error=Item+already+exists", status_code=303)
+
+    claimed_keys = {normalized, *clean_aliases}
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+
+    # Reassign any conflicting aliases (or aliases equal to the new item's name)
+    # away from older Tally items so POS lookup uses only the newly added item.
+    other_items = db.scalars(
+        select(TallyItem).where(
+            TallyItem.aliases.is_not(None),
+            TallyItem.aliases != "",
+            TallyItem.id != (existing.id if existing else -1),
+        )
+    ).all()
+    for other in other_items:
+        other_parts = [
+            p.strip()
+            for p in (other.aliases or "").replace("|", ",").split(",")
+            if p.strip()
+        ]
+        kept = [p for p in other_parts if p.lower() not in claimed_keys]
+        if len(kept) != len(other_parts):
+            other.aliases = ", ".join(kept)
+            other.updated_at = now
+
+    if existing:
+        existing.name = name
+        existing.normalized_name = normalized
+        existing.aliases = formatted_aliases
+        existing.active_status = "active"
+        existing.updated_at = now
+    else:
+        new_item = TallyItem(
+            name=name,
+            normalized_name=normalized,
+            aliases=formatted_aliases,
+            source="manual"
+        )
+        db.add(new_item)
     db.commit()
-    
+
     return RedirectResponse(url="/sales?added=1", status_code=303)
 
 @router.get("/sales", response_class=HTMLResponse)
