@@ -2232,7 +2232,7 @@
           const itemInput = row.querySelector("[data-cart-field='item']");
           if (itemInput) {
             itemInput.dataset.cartRowIndex = index;
-            if (document.activeElement !== itemInput) {
+            if (document.activeElement !== itemInput || !state.activeEditDirty) {
               itemInput.value = previewItemLabel(item);
             }
             const wrapper = itemInput.parentElement;
@@ -3712,6 +3712,18 @@
           throw new Error(cart.message || "Could not replace line item.");
         }
         renderCart(cart);
+        const replacedRowId = (cart.item && cart.item.id) || cart.merged_item_id || targetId;
+        const replacedRowData = (cart.items || []).find(r => String(r.id) === String(replacedRowId));
+        if (replacedRowData) {
+          const replacedItemInput = inputForCartItemField(replacedRowId, "item");
+          if (replacedItemInput) {
+            replacedItemInput.value = previewItemLabel(replacedRowData);
+            if (state.activeEditField === replacedItemInput || document.activeElement === replacedItemInput) {
+              state.activeEditOriginalValue = replacedItemInput.value;
+              state.activeEditDirty = false;
+            }
+          }
+        }
         markLoadedSaleDirty();
         setStatus(cart.message || successMessage, "success");
         return cart;
